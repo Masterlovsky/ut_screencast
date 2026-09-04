@@ -2,9 +2,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-    TYPE_INJECT_KEYCODE, TYPE_INJECT_TOUCH_EVENT, TYPE_SET_CLIPBOARD,
+    TYPE_INJECT_KEYCODE, TYPE_INJECT_TOUCH_EVENT, TYPE_SET_CLIPBOARD, TYPE_RESET_VIDEO,
     encodeInjectKeycode, encodeInjectTouchEvent, encodeScrollEvent,
-    encodeBackOrScreenOn, encodeSetClipboard, encodeSetDisplayPower,
+    encodeBackOrScreenOn, encodeSetClipboard, encodeSetDisplayPower, encodeResetVideo,
     encodeSimple, scrollToI16, pressureToU16, wheelDeltaToScrollTicks,
 } from "../src/utils/scrcpy/controlMessages.js";
 
@@ -83,4 +83,9 @@ test("encodeSetDisplayPower / encodeBackOrScreenOn / encodeSimple", () => {
     assert.deepEqual([...encodeSetDisplayPower(true)], [10, 1]);
     assert.deepEqual([...encodeBackOrScreenOn(0)], [4, 0]);
     assert.deepEqual([...encodeSimple(5)], [5]);
+});
+
+test("encodeResetVideo 请求编码器立即输出新的关键帧", () => {
+    assert.equal(TYPE_RESET_VIDEO, 17);
+    assert.deepEqual([...encodeResetVideo()], [17]);
 });

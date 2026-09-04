@@ -10,6 +10,7 @@ export const TYPE_COLLAPSE_PANELS = 7;
 export const TYPE_GET_CLIPBOARD = 8;
 export const TYPE_SET_CLIPBOARD = 9;
 export const TYPE_SET_DISPLAY_POWER = 10;
+export const TYPE_RESET_VIDEO = 17;
 
 export const ACTION_DOWN = 0;
 export const ACTION_UP = 1;
@@ -96,6 +97,10 @@ export function encodeSetClipboard({ text, paste = false, sequence = 0 }) {
 
 export function encodeSetDisplayPower(on) {
     return Uint8Array.of(TYPE_SET_DISPLAY_POWER, on ? 1 : 0);
+}
+
+export function encodeResetVideo() {
+    return Uint8Array.of(TYPE_RESET_VIDEO);
 }
 
 export function encodeSimple(type) {

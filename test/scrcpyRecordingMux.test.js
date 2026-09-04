@@ -41,7 +41,7 @@ test("finalize 前必须有 config 帧（拿到 SPS/PPS 才能建 avcC）", () =
 test("只喂 config 不喂媒体帧时 finalize 给出明确错误", () => {
     const recorder = createMp4Recorder({ width: 100, height: 100, createChunk });
     recorder.addFrame({ pts: 0, keyFrame: false, config: true, data: annexB([sps, pps]) });
-    assert.throws(() => recorder.finalize(), /画面帧/);
+    assert.throws(() => recorder.finalize(), /关键帧/);
 });
 
 test("时间戳以首帧为基准归零", async () => {
@@ -54,4 +54,30 @@ test("时间戳以首帧为基准归零", async () => {
     recorder.finalize();
     assert.equal(chunks[0].timestamp, 0);
     assert.equal(chunks[1].timestamp, 16666);
+});
+
+test("中途开录时丢弃首个关键帧之前的 delta 帧", () => {
+    const chunks = [];
+    const spyCreate = (args) => { chunks.push(args); return createChunk(args); };
+    const recorder = createMp4Recorder({ width: 100, height: 100, createChunk: spyCreate });
+    recorder.addFrame({ pts: 1000, keyFrame: false, config: true, data: annexB([sps, pps]) });
+    recorder.addFrame({ pts: 2000, keyFrame: false, config: false, data: annexB([Uint8Array.of(0x41, 1)]) });
+    recorder.addFrame({ pts: 5000, keyFrame: true, config: false, data: annexB([Uint8Array.of(0x65, 2)]) });
+    recorder.addFrame({ pts: 25000, keyFrame: false, config: false, data: annexB([Uint8Array.of(0x41, 3)]) });
+    recorder.finalize();
+    assert.equal(chunks.length, 2);
+    assert.equal(chunks[0].type, "key");
+    assert.equal(chunks[0].timestamp, 0);
+    assert.equal(chunks[0].duration, 20000);
+    assert.equal(chunks[1].duration, 20000);
+});
+
+test("单帧录像也为末帧写入非零时长", () => {
+    const chunks = [];
+    const spyCreate = (args) => { chunks.push(args); return createChunk(args); };
+    const recorder = createMp4Recorder({ width: 100, height: 100, createChunk: spyCreate });
+    recorder.addFrame({ pts: 0, keyFrame: false, config: true, data: annexB([sps, pps]) });
+    recorder.addFrame({ pts: 0, keyFrame: true, config: false, data: annexB([Uint8Array.of(0x65, 1)]) });
+    recorder.finalize();
+    assert.equal(chunks[0].duration, 33333);
 });

@@ -8,7 +8,7 @@ import { createVideoStreamParser } from "../utils/scrcpy/streamParser.js";
 import { createMirrorDecoder } from "./videoDecoder.js";
 import {
     encodeInjectTouchEvent, encodeScrollEvent,
-    encodeInjectKeycode, encodeSetClipboard, encodeSetDisplayPower,
+    encodeInjectKeycode, encodeSetClipboard, encodeSetDisplayPower, encodeResetVideo,
     wheelDeltaToScrollTicks,
     ACTION_DOWN, ACTION_UP, ACTION_MOVE, BUTTON_PRIMARY,
 } from "../utils/scrcpy/controlMessages.js";
@@ -173,6 +173,9 @@ const toggleRecording = async () => {
         muxRecorder = createMp4Recorder({ width: sessionMeta.value!.width, height: sessionMeta.value!.height });
         if (lastConfigFrame) muxRecorder.addFrame(lastConfigFrame); // 中途开录也必须有 SPS/PPS 才能 finalize
         isRecording.value = true;
+        // scrcpy 4.1 的 RESET_VIDEO 会让编码器立即重新输出 config + IDR。
+        // 这样录像无需等待下一次周期关键帧，短录像也能从可独立解码的帧开始。
+        window.services.sendMirrorControl(encodeResetVideo());
         recordSeconds.value = 0;
         recordTimer = setInterval(() => { recordSeconds.value += 1; }, 1000);
         recordBusyText.value = "";
