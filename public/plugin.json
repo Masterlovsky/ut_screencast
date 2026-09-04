@@ -1,0 +1,23 @@
+{
+    "main": "index.html",
+    "preload": "preload/services.js",
+    "logo": "logo.png",
+    "development": {
+        "main": "http://localhost:5173"
+    },
+    "features": [
+        {
+            "code": "screenMirror",
+            "icon": "sublogos/screen-mirror.svg",
+            "explain": "投屏并操控安卓设备：独立窗口、鼠标键盘控制、MP4 录屏、关屏投射",
+            "cmds": [
+                "投屏",
+                "安卓投屏",
+                "投屏操控",
+                "安卓镜像",
+                "screen mirror",
+                "scrcpy"
+            ]
+        }
+    ]
+}
