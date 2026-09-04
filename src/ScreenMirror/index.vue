@@ -38,6 +38,8 @@ const devices = ref<any[]>([]);
 const selectedDevice = ref(props.initialDevice);
 const isSearching = ref(false);
 const searchError = ref("");
+// adb 缺失时显示安装引导卡片（区别于「无设备连接」的普通提示）
+const adbMissing = ref(false);
 const canvasRef = ref<HTMLCanvasElement | null>(null);
 const sessionMeta = ref<{ width: number; height: number } | null>(null);
 // 当前按下的指针（pointerId → 最近一次设备坐标），会话结束时清空
@@ -211,12 +213,15 @@ const searchDevices = async () => {
     try {
         const result = await window.services.getConnectedDevices(() => {});
         if (result.code === 0) {
+            adbMissing.value = false;
             devices.value = result.devices;
             if (!selectedDevice.value && result.devices.length === 1) {
                 selectedDevice.value = result.devices[0].id;
             }
         } else {
             searchError.value = result.error || "搜索设备失败";
+            const adb = await window.services.checkAdbAvailable();
+            adbMissing.value = !adb?.available;
         }
     } finally {
         isSearching.value = false;
@@ -478,7 +483,21 @@ onBeforeUnmount(() => {
                     <button class="btn btn-small" type="button" :disabled="isSearching || mirroring"
                         @click="searchDevices">{{ isSearching ? "搜索中..." : "刷新设备" }}</button>
                 </div>
-                <p v-if="searchError" class="error-text">{{ searchError }}</p>
+                <div v-if="adbMissing" class="adb-guide">
+                    <h2>未检测到 adb</h2>
+                    <p>本插件依赖 Android 官方平台工具 adb（免费命令行工具）：</p>
+                    <ol>
+                        <li>下载 Platform Tools：
+                            <a href="https://developer.android.com/tools/releases/platform-tools" target="_blank"
+                                rel="noopener">官方下载页</a>（国内可搜索「platform-tools 下载」选镜像站）
+                        </li>
+                        <li>解压到固定目录（如 <code>D:\platform-tools</code>），将该目录加入系统环境变量 PATH</li>
+                        <li>重启 uTools 以继承新的 PATH，然后点击「重新检测」</li>
+                    </ol>
+                    <button class="btn btn-small" type="button" :disabled="isSearching" @click="searchDevices">{{
+                        isSearching ? "检测中..." : "重新检测" }}</button>
+                </div>
+                <p v-else-if="searchError" class="error-text">{{ searchError }}</p>
                 <p v-else-if="devices.length === 0" class="hint">未发现设备，请确认 adb 连接后刷新</p>
             </div>
             <div v-if="props.standalone || mirroring" class="mirror-workspace">
@@ -800,5 +819,45 @@ onBeforeUnmount(() => {
     .sidebar-actions {
         grid-template-columns: 1fr;
     }
+}
+
+.adb-guide {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 14px 16px;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-control);
+    background: var(--color-primary-soft);
+    font-size: 13px;
+    color: var(--text-secondary);
+}
+
+.adb-guide h2 {
+    margin: 0;
+    font-size: 14px;
+    color: var(--text-primary);
+}
+
+.adb-guide ol {
+    margin: 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.adb-guide a {
+    color: var(--color-primary);
+}
+
+.adb-guide code {
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: var(--surface-muted);
+}
+
+.adb-guide .btn {
+    align-self: flex-start;
 }
 </style>
