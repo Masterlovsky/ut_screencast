@@ -23,9 +23,6 @@
   <rect width="512" height="512" fill="url(#bgTint)"/>
   <rect width="512" height="512" fill="url(#bgHalo)"/>
   <rect width="512" height="512" fill="url(#dots)"/>
-  <g class="corner-guard" fill="none" stroke="#9bbbd8" stroke-width="16" stroke-linecap="round" stroke-linejoin="miter">
-    <path d="M382 30H482V130"/><path d="M130 482H30V382"/>
-  </g>
   <circle cx="256" cy="256" r="196" fill="none" stroke="#e3edf9" stroke-width="2.5" stroke-dasharray="4 14"/>
   <circle cx="256" cy="256" r="160" fill="none" stroke="#ecf3fc" stroke-width="2"/>
 
@@ -58,6 +55,8 @@
     <rect x="-52" y="-88" width="104" height="186" rx="18" fill="#ffffff" stroke="#39526e" stroke-width="9"/>
     <rect x="-42" y="-74" width="84" height="148" rx="9" fill="#dbeeff"/>
     <path class="mirror-brand" d="M-26 10 a26 26 0 0 1 52 0 Z" fill="#1673dd"/>
+    <line class="mirror-brand" x1="-15" y1="-14" x2="-20" y2="-25" stroke="#1673dd" stroke-width="6" stroke-linecap="round"/>
+    <line class="mirror-brand" x1="15" y1="-14" x2="20" y2="-25" stroke="#1673dd" stroke-width="6" stroke-linecap="round"/>
     <circle cx="-9" cy="2" r="3.5" fill="#dbeeff"/>
     <circle cx="9" cy="2" r="3.5" fill="#dbeeff"/>
     <line x1="-4" y1="64" x2="4" y2="64" stroke="#1673dd" stroke-width="5" stroke-linecap="round"/>
@@ -75,7 +74,6 @@
       [fill="#dbe9f8"] { fill: #2f3642; }
       [stroke="#e3edf9"] { stroke: #333a46; }
       [stroke="#ecf3fc"] { stroke: #2b313b; }
-      .corner-guard { stroke: #6f91b2; }
 
       /* 镜像头像：安卓品牌绿 */
       .mirror-brand { fill: #2eaa66; stroke: #36c275; }

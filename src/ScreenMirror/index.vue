@@ -580,7 +580,7 @@ onBeforeUnmount(() => {
                 <span v-if="lastEndReason && !mirroring" class="error-text disconnect-reason">已断开：{{ lastEndReason }}</span>
                 <button class="btn btn-primary" type="button"
                     :disabled="!selectedDevice || starting || mirroring" @click="startMirror">{{
-                        starting ? "启动中..." : (!props.standalone ? "在独立窗口开始投屏" : (lastEndReason ? "重新连接" : "开始投屏"))
+                        starting ? "启动中..." : (lastEndReason ? "重新连接" : "开始投屏")
                     }}</button>
             </div>
             <LogPanel v-if="!props.standalone || !mirroring" :content="output" :status="badgeStatus" @clear="clearOutput" />
