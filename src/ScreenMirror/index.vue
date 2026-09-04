@@ -1,0 +1,804 @@
+<script lang="ts" setup>
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { useTaskRunner } from "../composables/useTaskRunner.js";
+import Statusbar from "../components/Statusbar.vue";
+import LogPanel from "../components/LogPanel.vue";
+import "../styles/common.css";
+import { createVideoStreamParser } from "../utils/scrcpy/streamParser.js";
+import { createMirrorDecoder } from "./videoDecoder.js";
+import {
+    encodeInjectTouchEvent, encodeScrollEvent,
+    encodeInjectKeycode, encodeSetClipboard, encodeSetDisplayPower,
+    wheelDeltaToScrollTicks,
+    ACTION_DOWN, ACTION_UP, ACTION_MOVE, BUTTON_PRIMARY,
+} from "../utils/scrcpy/controlMessages.js";
+import { mapKeyboardEvent, mapKeyToShortcut } from "../utils/scrcpy/keycodes.js";
+import { createMp4Recorder } from "../utils/scrcpy/recordingMux.js";
+
+const props = withDefaults(defineProps<{ standalone?: boolean; initialDevice?: string }>(), {
+    standalone: false,
+    initialDevice: "",
+});
+
+// 投屏是长驻会话，不能用 useTaskRunner.run()（它等待任务完成）；
+// runner 只借 status 徽章/日志能力，连接态用独立的 mirroring ref。
+const { status, statusText, output, onLog, reset, clearOutput } = useTaskRunner({
+    statusTextMap: { idle: "未连接", running: "投屏中", success: "已停止", error: "异常" },
+});
+const mirroring = ref(false);
+// 首次启动需推送 scrcpy-server（数秒窗口），期间禁止重复点击开始
+const starting = ref(false);
+// 最近一次意外断开的原因（onEnded 写入，重连成功后清空）；空串 = 无断开
+const lastEndReason = ref("");
+const badgeStatus = computed(() => (mirroring.value ? "running" : status.value));
+// 非投屏态不再留空白徽章：透出 runner 的 未连接/已停止/异常
+const badgeStatusText = computed(() => (mirroring.value ? "投屏中" : statusText.value));
+
+const devices = ref<any[]>([]);
+const selectedDevice = ref(props.initialDevice);
+const isSearching = ref(false);
+const searchError = ref("");
+const canvasRef = ref<HTMLCanvasElement | null>(null);
+const sessionMeta = ref<{ width: number; height: number } | null>(null);
+// 当前按下的指针（pointerId → 最近一次设备坐标），会话结束时清空
+const activePointers = new Map();
+const webCodecsSupported = typeof VideoDecoder !== "undefined";
+let parser: { push: (b: Uint8Array) => void } | null = null;
+let decoder: ReturnType<typeof createMirrorDecoder> | null = null;
+let viewerWindow: any = null;
+let removeWindowSizeListener: null | (() => void) = null;
+let lastReportedVideoSize = "";
+
+const fitMirrorWindowToVideo = (size: { width?: number; height?: number }) => {
+    if (!viewerWindow || viewerWindow.isDestroyed?.()) return;
+    const videoWidth = Number(size?.width);
+    const videoHeight = Number(size?.height);
+    if (!(videoWidth > 0 && videoHeight > 0)) return;
+    // 全屏/最大化是用户的明确选择，不主动改变其窗口状态。
+    if (viewerWindow.isFullScreen?.() || viewerWindow.isMaximized?.()) return;
+
+    const bounds = viewerWindow.getBounds();
+    const area = window.utools.getDisplayMatching(bounds).workArea;
+    const [outerWidth, outerHeight] = viewerWindow.getSize();
+    const [contentWidth, contentHeight] = viewerWindow.getContentSize();
+    const frameWidth = Math.max(0, outerWidth - contentWidth);
+
+    // 投屏态内容：左右各 10px + 10px 间距 + 218px 侧栏；画面按视频比例占满可用高度。
+    const layoutWidth = 248;
+    const stageHeight = Math.max(320, contentHeight - 20);
+    const idealContentWidth = Math.round(stageHeight * videoWidth / videoHeight + layoutWidth);
+    const minWidth = Math.min(area.width, 568);
+    const maxWidth = Math.max(minWidth, Math.floor(area.width * 0.96));
+    const targetWidth = Math.min(maxWidth, Math.max(minWidth, idealContentWidth + frameWidth));
+    const targetHeight = Math.min(outerHeight, area.height);
+    const x = Math.round(area.x + (area.width - targetWidth) / 2);
+    const y = Math.round(area.y + (area.height - targetHeight) / 2);
+
+    viewerWindow.setSize(targetWidth, targetHeight);
+    viewerWindow.setPosition(x, y);
+};
+
+const reportVideoSize = (size: { width: number; height: number }) => {
+    sessionMeta.value = size;
+    if (!props.standalone || !window.utools?.sendToParent) return;
+    const sizeKey = `${size.width}x${size.height}`;
+    if (sizeKey === lastReportedVideoSize) return;
+    lastReportedVideoSize = sizeKey;
+    window.utools.sendToParent("mirror-window-size", size);
+};
+
+const openMirrorWindow = () => {
+    if (!window.utools?.createBrowserWindow) {
+        searchError.value = "当前环境不支持独立投屏窗口";
+        return;
+    }
+    if (viewerWindow && !viewerWindow.isDestroyed?.()) {
+        viewerWindow.show();
+        viewerWindow.moveTop?.();
+        return;
+    }
+    const display = window.utools.getDisplayNearestPoint(window.utools.getCursorScreenPoint());
+    const area = display.workArea;
+    const height = Math.floor(area.height * 0.94);
+    // 分辨率元数据尚未返回时使用中性的初始宽度；连接后再按设备比例精确调整。
+    const width = Math.min(area.width, Math.max(680, Math.floor(height * 0.72)));
+    const x = Math.round(area.x + (area.width - width) / 2);
+    const y = Math.round(area.y + (area.height - height) / 2);
+    const params = new URLSearchParams({ view: "screenMirror", device: selectedDevice.value });
+    const url = window.utools.isDev()
+        ? `${window.location.origin}${window.location.pathname}?${params}`
+        : `index.html?${params}`;
+    removeWindowSizeListener?.();
+    removeWindowSizeListener = window.services.onMirrorWindowSizeRequest?.(fitMirrorWindowToVideo) || null;
+    viewerWindow = window.utools.createBrowserWindow(url, {
+        title: `安卓投屏 - ${selectedDevice.value}`,
+        width, height, x, y,
+        show: false,
+        frame: true,
+        resizable: true,
+        fullscreenable: true,
+        backgroundColor: "#11161d",
+        webPreferences: {
+            preload: window.services.getPreloadPath(),
+            zoomFactor: 1,
+        },
+    }, () => {
+        viewerWindow?.show();
+        viewerWindow?.moveTop?.();
+    });
+    viewerWindow.on?.("closed", () => {
+        viewerWindow = null;
+        removeWindowSizeListener?.();
+        removeWindowSizeListener = null;
+    });
+};
+
+// ---- 录屏保存：live-feed 帧实时喂 mp4 muxer，停止时封装保存并清理临时裸流 ----
+const isRecording = ref(false);
+const recordSeconds = ref(0);
+const recordBusyText = ref("");
+let recordTimer: number | ReturnType<typeof setInterval> | null = null;
+let muxRecorder: ReturnType<typeof createMp4Recorder> | null = null;
+let recordFilePath = "";          // startMirrorRecording 返回的临时裸流路径
+let lastConfigFrame: any = null;  // 最近一个 config 帧（含 SPS/PPS），中途开录时补喂
+
+// onFrame 分流：缓存 config 帧；录制时同步喂 muxer（帧对象 data 是 parser 子数组，引用安全）
+const feedRecorder = (frame: any) => muxRecorder?.addFrame(frame);
+
+// 会话终止时的录制兜底：清计时器并摘掉 muxer 与 lastConfigFrame（防跨会话陈旧 SPS/PPS 流入新会话录制）
+const clearRecordingState = () => {
+    if (recordTimer) { clearInterval(recordTimer); recordTimer = null; }
+    isRecording.value = false;
+    // 兜底清 busy 文本：录制启动 IPC 窗口期会话死亡（onEnded 先于 IPC 返回）时不致卡死
+    // "正在启动录制..."，否则录制按钮跨会话永久禁用
+    recordBusyText.value = "";
+    muxRecorder = null;
+    lastConfigFrame = null;
+};
+
+const toggleRecording = async () => {
+    if (recordBusyText.value) return;
+    if (!isRecording.value) {
+        // 防抖：等待 IPC 期间按钮即禁用，双击不再退化为 立刻开始→立刻停止→弹零帧保存框
+        recordBusyText.value = "正在启动录制...";
+        const result = await window.services.startMirrorRecording();
+        if (result.code !== 0) {
+            searchError.value = result.error || "无法开始录制";
+            recordBusyText.value = "";
+            return;
+        }
+        recordFilePath = result.path;
+        muxRecorder = createMp4Recorder({ width: sessionMeta.value!.width, height: sessionMeta.value!.height });
+        if (lastConfigFrame) muxRecorder.addFrame(lastConfigFrame); // 中途开录也必须有 SPS/PPS 才能 finalize
+        isRecording.value = true;
+        recordSeconds.value = 0;
+        recordTimer = setInterval(() => { recordSeconds.value += 1; }, 1000);
+        recordBusyText.value = "";
+        return;
+    }
+    // 停止：收流 → 直接 finalize（帧已实时喂入 muxer）→ 保存 → 清理临时裸流
+    recordBusyText.value = "正在封装 MP4...";
+    if (recordTimer) { clearInterval(recordTimer); recordTimer = null; }
+    await window.services.stopMirrorRecording();
+    isRecording.value = false;
+    try {
+        const mp4 = muxRecorder!.finalize();
+        muxRecorder = null; // 立即摘引用：保存对话框期间视频流仍在推进，迟到的 addFrame 会对已 finalize 的 muxer 抛错
+        const savePath = await window.utools.showSaveDialog({
+            title: "保存投屏录像",
+            defaultPath: `screen-mirror-${new Date().toISOString().replace(/[:.]/g, "-")}.mp4`,
+        });
+        if (savePath) {
+            await window.services.writeMirrorFile(savePath, mp4);
+            window.utools.showNotification("录像已保存");
+        }
+        await window.services.deleteTempFile(recordFilePath);
+    } catch (err: any) {
+        searchError.value = "封装失败: " + (err?.message || err);
+    } finally {
+        recordBusyText.value = "";
+        muxRecorder = null;
+    }
+};
+
+const fmtTime = (s: number) =>
+    `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+
+const searchDevices = async () => {
+    if (!window.services) return;
+    isSearching.value = true;
+    searchError.value = "";
+    try {
+        const result = await window.services.getConnectedDevices(() => {});
+        if (result.code === 0) {
+            devices.value = result.devices;
+            if (!selectedDevice.value && result.devices.length === 1) {
+                selectedDevice.value = result.devices[0].id;
+            }
+        } else {
+            searchError.value = result.error || "搜索设备失败";
+        }
+    } finally {
+        isSearching.value = false;
+    }
+};
+
+const onEnded = (reason: string) => {
+    mirroring.value = false;
+    activePointers.clear();
+    // 录制中会话断开：preload 会话已拆（stopMirrorRecording 只会返回“未在录制”），
+    // 不能再走停止封装流程；用开录时记下的 recordFilePath 提示用户裸流位置，临时文件保留
+    if (isRecording.value) {
+        searchError.value = `会话中断，裸流保留于 ${recordFilePath}（含协议帧头，需工具转换后播放）`;
+    }
+    clearRecordingState();
+    // 补齐管线拆除：不 reset 的话旧 VideoDecoder 保持打开（反复断连重连会累积泄漏）且画布残留冻结帧
+    decoder?.reset();
+    parser = null;
+    sessionMeta.value = null; // 清死会话坐标：聚焦画布的键盘/指针自然短路，重连瞬间也不会复用旧 meta
+    lastEndReason.value = reason;
+    reset();
+    onLog(`[mirror] 会话结束: ${reason}\n`);
+};
+
+const startMirror = async () => {
+    if (starting.value || mirroring.value) return;
+    starting.value = true;
+    try {
+        if (!props.standalone) {
+            if (!selectedDevice.value) return;
+            openMirrorWindow();
+            return;
+        }
+        if (!selectedDevice.value || !canvasRef.value) return;
+        if (!webCodecsSupported) {
+            searchError.value = "当前 uTools 内核不支持 WebCodecs，请升级 uTools 后重试";
+            return;
+        }
+        decoder = createMirrorDecoder({
+            canvas: canvasRef.value,
+            onSize: reportVideoSize,
+        });
+        parser = createVideoStreamParser({
+            onSessionMeta: (m) => reportVideoSize({ width: m.width, height: m.height }),
+            // 帧管线围堵：解码器 error 后已关闭，后续每帧 decode() 抛 InvalidStateError；muxer 时间戳违规同理。
+            // 一次抛错若穿透 parser.push 会进 preload 的 socket data 处理器成未捕获异常风暴，这里兜住。
+            onFrame: (f) => {
+                if (f.config) lastConfigFrame = f;
+                try { decoder?.push(f); feedRecorder(f); }
+                catch (e) { console.error("[mirror] frame pipeline error", e); }
+            },
+        });
+        const result = await window.services.startScreenMirror(
+            selectedDevice.value, { ...quality }, (buf: Uint8Array) => parser?.push(buf), onEnded, onLog,
+            undefined,
+        );
+        if (result.code !== 0) {
+            searchError.value = result.error || "启动投屏失败";
+            return;
+        }
+        mirroring.value = true;
+        // 新会话设备屏幕必然点亮，同步关屏状态（preload 侧 screenPoweredOff 亦为默认 false）
+        screenOff.value = false;
+        lastEndReason.value = "";
+    } catch (err: any) {
+        // preload 侧抛出的异常（而非返回 code:1）必须显现在 UI，不能成为静默的未处理 rejection
+        searchError.value = "启动投屏失败: " + (err?.message || err);
+    } finally {
+        starting.value = false;
+    }
+};
+
+const stopMirror = async () => {
+    // 主动停止时若在录制，先走正常停止封装（收流→finalize→保存框→清临时文件，保住完整 MP4）
+    if (isRecording.value) await toggleRecording();
+    // busy 边缘（封装进行中无法再收流）才回落裸流路径：临时文件保留给用户自行处理
+    if (isRecording.value) {
+        window.utools.showNotification(`录制已中断，裸流保留于 ${recordFilePath}（含协议帧头，需工具转换后播放）`);
+    }
+    mirroring.value = false;
+    activePointers.clear();
+    // 先于 await 拆管线：flush 等待期间（0-500ms）迟到的缓冲帧不得经旧 parser/decoder 复活已清空的 sessionMeta
+    decoder?.reset();
+    parser = null;
+    sessionMeta.value = null; // 会话已拆：清坐标让键盘/指针短路，不再向死套接字发送
+    // preload 的 stopScreenMirror 会按 screenPoweredOff 自动点亮设备屏幕
+    screenOff.value = false;
+    await window.services.stopScreenMirror();
+    clearRecordingState();
+};
+
+// ---- 鼠标操控：canvas pointer/wheel → 设备端触摸/滚轮 ----
+
+const send = (u8) => window.services?.sendMirrorControl(u8);
+
+// canvas 以 object-fit: contain 居中，先算出实际显示区，再映射回设备坐标并夹紧到画面内
+const toDevicePoint = (e) => {
+    const meta = sessionMeta.value;
+    const canvas = canvasRef.value;
+    if (!meta || !canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    const scale = Math.min(rect.width / meta.width, rect.height / meta.height);
+    const displayW = meta.width * scale;
+    const displayH = meta.height * scale;
+    const offX = (rect.width - displayW) / 2;
+    const offY = (rect.height - displayH) / 2;
+    const x = Math.round((e.clientX - rect.left - offX) / scale);
+    const y = Math.round((e.clientY - rect.top - offY) / scale);
+    return {
+        x: Math.min(meta.width - 1, Math.max(0, x)),
+        y: Math.min(meta.height - 1, Math.max(0, y)),
+    };
+};
+
+const onPointerDown = (e) => {
+    if (!sessionMeta.value) return;
+    e.preventDefault();
+    e.target.setPointerCapture(e.pointerId);
+    const point = toDevicePoint(e);
+    if (!point) return;
+    const { x, y } = point;
+    activePointers.set(e.pointerId, { x, y });
+    send(encodeInjectTouchEvent({
+        action: ACTION_DOWN, pointerId: e.pointerId, x, y,
+        screenWidth: sessionMeta.value.width, screenHeight: sessionMeta.value.height,
+        pressure: 1, actionButton: BUTTON_PRIMARY, buttons: BUTTON_PRIMARY,
+    }));
+};
+
+const onPointerMove = (e) => {
+    if (!activePointers.has(e.pointerId) || !sessionMeta.value) return;
+    e.preventDefault();
+    const point = toDevicePoint(e);
+    if (!point) return;
+    const { x, y } = point;
+    activePointers.set(e.pointerId, { x, y });
+    send(encodeInjectTouchEvent({
+        action: ACTION_MOVE, pointerId: e.pointerId, x, y,
+        screenWidth: sessionMeta.value.width, screenHeight: sessionMeta.value.height,
+        pressure: 1, buttons: BUTTON_PRIMARY,
+    }));
+};
+
+// pointercancel 也走同一清理路径，避免残留 activePointers 条目
+const onPointerUp = (e) => {
+    if (!activePointers.has(e.pointerId) || !sessionMeta.value) return;
+    e.preventDefault();
+    const point = toDevicePoint(e);
+    if (!point) return;
+    const { x, y } = point;
+    activePointers.delete(e.pointerId);
+    send(encodeInjectTouchEvent({
+        action: ACTION_UP, pointerId: e.pointerId, x, y,
+        screenWidth: sessionMeta.value.width, screenHeight: sessionMeta.value.height,
+        pressure: 0, buttons: 0,
+    }));
+};
+
+const onWheel = (e) => {
+    if (!sessionMeta.value) return;
+    e.preventDefault();
+    const point = toDevicePoint(e);
+    if (!point) return;
+    const { x, y } = point;
+    // 反转 DOM wheel 方向，使触控板双指手势像直接拖动手机内容一样自然。
+    const ticks = wheelDeltaToScrollTicks(e.deltaY);
+    send(encodeScrollEvent({
+        x, y, screenWidth: sessionMeta.value.width, screenHeight: sessionMeta.value.height,
+        vScroll: ticks,
+    }));
+};
+
+// ---- 键盘与文本发送：canvas 聚焦时按键直达设备；工具栏快捷键/文本输入框 ----
+
+const onKeydown = (e: KeyboardEvent) => {
+    if (!sessionMeta.value) return;
+    const mapped = mapKeyboardEvent(e);
+    if (!mapped) return;
+    e.preventDefault();
+    send(encodeInjectKeycode({ action: ACTION_DOWN, keycode: mapped.keycode, metaState: mapped.metaState }));
+};
+const onKeyup = (e: KeyboardEvent) => {
+    if (!sessionMeta.value) return;
+    const mapped = mapKeyboardEvent(e);
+    if (!mapped) return;
+    e.preventDefault();
+    send(encodeInjectKeycode({ action: ACTION_UP, keycode: mapped.keycode, metaState: mapped.metaState }));
+};
+
+const shortcuts: Array<{ name: string; label: string }> = [
+    { name: "back", label: "返回" },
+    { name: "home", label: "Home" },
+    { name: "appSwitch", label: "多任务" },
+    { name: "volumeDown", label: "音量−" },
+    { name: "volumeUp", label: "音量+" },
+    { name: "power", label: "电源" },
+];
+const tapShortcut = (name: string) => {
+    const keycode = mapKeyToShortcut(name);
+    send(encodeInjectKeycode({ action: ACTION_DOWN, keycode }));
+    setTimeout(() => send(encodeInjectKeycode({ action: ACTION_UP, keycode })), 30);
+};
+
+const sendTextValue = ref("");
+const sendText = () => {
+    const text = sendTextValue.value;
+    if (!text) return;
+    send(encodeSetClipboard({ text, paste: true }));
+    sendTextValue.value = "";
+};
+
+// ---- 关屏投射：设备屏幕关闭但视频流/操控继续（scrcpy SET_DISPLAY_POWER） ----
+const screenOff = ref(false);
+const toggleScreenPower = () => {
+    screenOff.value = !screenOff.value;
+    send(encodeSetDisplayPower(!screenOff.value));
+};
+
+// ---- 画质调节：scrcpy 的分辨率/帧率/码率参数需进程重启才生效，改动即"停止→按新参数重启" ----
+// 默认采用 1080p；如需更低延迟或更低带宽占用，可手动降到 720p。
+const quality = reactive({ maxSize: 1080, maxFps: 30, videoBitRate: 4000000 });
+const qualityDirty = ref(false);
+watch(quality, () => { qualityDirty.value = true; });
+
+const applyQuality = async () => {
+    if (!mirroring.value) return;
+    if (isRecording.value) { searchError.value = "录制中不能调整画质"; return; }
+    await stopMirror();
+    await startMirror(); // startMirror 内部把 quality 传给 options
+    qualityDirty.value = false;
+};
+
+onMounted(async () => {
+    await searchDevices();
+    if (props.standalone && selectedDevice.value) await startMirror();
+});
+onBeforeUnmount(() => {
+    removeWindowSizeListener?.();
+    removeWindowSizeListener = null;
+    if (props.standalone) stopMirror();
+});
+</script>
+
+<template>
+    <div class="container" :class="{ 'is-mirroring': mirroring }">
+        <Statusbar v-if="!props.standalone || !mirroring" logo="sublogos/screen-mirror.svg" eyebrow="Android Tools" title="安卓投屏"
+            description="在插件窗口内查看并操控 Android 设备"
+            :status="badgeStatus" :statusText="badgeStatusText" />
+        <div class="content">
+            <div v-show="!mirroring" class="config-section">
+                <div class="config-row">
+                    <label class="field-label" for="mirror-device">目标设备</label>
+                    <select id="mirror-device" v-model="selectedDevice" class="text-input" :disabled="mirroring">
+                        <option value="" disabled>请选择设备</option>
+                        <option v-for="d in devices" :key="d.id" :value="d.id">
+                            {{ d.displayName }}（{{ d.id }}）
+                        </option>
+                    </select>
+                    <button class="btn btn-small" type="button" :disabled="isSearching || mirroring"
+                        @click="searchDevices">{{ isSearching ? "搜索中..." : "刷新设备" }}</button>
+                </div>
+                <p v-if="searchError" class="error-text">{{ searchError }}</p>
+                <p v-else-if="devices.length === 0" class="hint">未发现设备，请确认 adb 连接后刷新</p>
+            </div>
+            <div v-if="props.standalone || mirroring" class="mirror-workspace">
+                <div class="mirror-stage">
+                    <canvas ref="canvasRef" class="mirror-canvas" tabindex="0"
+                        @pointerdown="onPointerDown" @pointermove="onPointerMove"
+                        @pointerup="onPointerUp" @pointercancel="onPointerUp" @wheel="onWheel"
+                        @keydown="onKeydown" @keyup="onKeyup"></canvas>
+                    <p v-if="!sessionMeta" class="hint mirror-placeholder">正在连接设备画面…</p>
+                </div>
+
+                <aside v-if="mirroring" class="mirror-sidebar" aria-label="投屏控制栏">
+                    <div class="mirror-sidebar-head">
+                        <div>
+                            <span class="sidebar-eyebrow">投屏中</span>
+                            <strong>投屏控制</strong>
+                        </div>
+                        <span class="live-dot" title="投屏中"></span>
+                    </div>
+
+                    <section class="toolbar-group">
+                        <h2>画质</h2>
+                        <label class="sidebar-field"><span>分辨率</span>
+                            <select v-model.number="quality.maxSize" class="text-input" :disabled="isRecording" @change="applyQuality">
+                                <option :value="0">原画</option>
+                                <option :value="720">720p</option>
+                                <option :value="1080">1080p</option>
+                            </select>
+                        </label>
+                        <label class="sidebar-field"><span>帧率</span>
+                            <select v-model.number="quality.maxFps" class="text-input" :disabled="isRecording" @change="applyQuality">
+                                <option :value="0">不限</option>
+                                <option :value="30">30 fps</option>
+                                <option :value="60">60 fps</option>
+                            </select>
+                        </label>
+                        <label class="sidebar-field"><span>码率</span>
+                            <select v-model.number="quality.videoBitRate" class="text-input" :disabled="isRecording" @change="applyQuality">
+                                <option :value="4000000">4 Mbps</option>
+                                <option :value="8000000">8 Mbps</option>
+                                <option :value="16000000">16 Mbps</option>
+                            </select>
+                        </label>
+                    </section>
+
+                    <section class="toolbar-group">
+                        <h2>导航按键</h2>
+                        <div class="shortcut-grid">
+                            <button v-for="s in shortcuts" :key="s.name" class="btn btn-small" type="button"
+                                @mousedown.prevent @click="tapShortcut(s.name)">{{ s.label }}</button>
+                        </div>
+                    </section>
+
+                    <section class="toolbar-group">
+                        <h2>设备操作</h2>
+                        <div class="sidebar-actions">
+                            <button class="btn btn-small" :class="{ 'btn-danger': screenOff }" type="button"
+                                @mousedown.prevent @click="toggleScreenPower">{{ screenOff ? "点亮屏幕" : "关屏投射" }}</button>
+                            <button class="btn btn-small" :class="{ 'btn-danger': isRecording }" type="button"
+                                :disabled="!mirroring || !!recordBusyText || !sessionMeta"
+                                @mousedown.prevent @click="toggleRecording">{{
+                                    recordBusyText || (isRecording ? `● 录制 ${fmtTime(recordSeconds)}` : "开始录制")
+                                }}</button>
+                        </div>
+                    </section>
+
+                    <section class="toolbar-group text-send-group">
+                        <h2>发送文本</h2>
+                        <input v-model="sendTextValue" class="text-input mirror-text-input" type="text"
+                            placeholder="支持中文，Enter 发送" @keyup.enter="sendText" />
+                        <button class="btn btn-small" type="button" :disabled="!sendTextValue"
+                            @mousedown.prevent @click="sendText">发送到设备</button>
+                    </section>
+
+                    <p v-if="searchError" class="error-text sidebar-error">{{ searchError }}</p>
+                    <button class="btn btn-danger stop-mirror-button" type="button" @click="stopMirror">停止投屏</button>
+                </aside>
+            </div>
+            <div v-if="!mirroring" class="actions">
+                <span v-if="lastEndReason && !mirroring" class="error-text disconnect-reason">已断开：{{ lastEndReason }}</span>
+                <button class="btn btn-primary" type="button"
+                    :disabled="!selectedDevice || starting || mirroring" @click="startMirror">{{
+                        starting ? "启动中..." : (!props.standalone ? "在独立窗口开始投屏" : (lastEndReason ? "重新连接" : "开始投屏"))
+                    }}</button>
+            </div>
+            <LogPanel v-if="!props.standalone || !mirroring" :content="output" :status="badgeStatus" @clear="clearOutput" />
+        </div>
+    </div>
+</template>
+
+<style scoped>
+.container {
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+}
+
+.container.is-mirroring {
+    height: 100vh;
+    min-height: 0;
+    overflow: hidden;
+}
+
+.content {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: var(--content-gap);
+}
+
+.is-mirroring .content {
+    width: 100%;
+    max-width: none;
+    min-height: 0;
+    padding: 10px;
+    overflow: hidden;
+}
+
+.config-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.mirror-workspace {
+    display: flex;
+    flex: 1 1 0;
+    gap: 10px;
+    min-width: 0;
+    min-height: 320px;
+}
+
+.mirror-stage {
+    position: relative;
+    display: flex;
+    flex: 1 1 0;
+    align-items: center;
+    justify-content: center;
+    min-width: 0;
+    min-height: 320px;
+    background: #000;
+    border: 1px solid #202b37;
+    border-radius: 10px;
+    overflow: hidden;
+}
+
+.mirror-canvas {
+    display: block;
+    max-width: 100%;
+    max-height: 60vh;
+    object-fit: contain;
+    /* 触屏宿主上防止触摸拖动被浏览器 pan 手势抢走（退化为 pointercancel） */
+    touch-action: none;
+}
+
+.is-mirroring .mirror-workspace,
+.is-mirroring .mirror-stage {
+    min-height: 240px;
+}
+
+.is-mirroring .mirror-canvas {
+    width: 100%;
+    height: 100%;
+    max-width: 100%;
+    max-height: 100%;
+}
+
+.mirror-placeholder {
+    position: absolute;
+    inset: 50% auto auto 50%;
+    margin: 0;
+    transform: translate(-50%, -50%);
+}
+
+.mirror-sidebar {
+    display: flex;
+    flex: 0 0 218px;
+    flex-direction: column;
+    gap: 14px;
+    min-height: 0;
+    padding: 16px;
+    border: 1px solid #273442;
+    border-radius: 10px;
+    background: #151d26;
+    color: #e7edf4;
+    overflow-x: hidden;
+    overflow-y: auto;
+}
+
+.mirror-sidebar-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-bottom: 4px;
+}
+
+.mirror-sidebar-head > div {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.mirror-sidebar-head strong {
+    font-size: 16px;
+}
+
+.sidebar-eyebrow {
+    color: #6fca95;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 1.4px;
+}
+
+.live-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: #45c477;
+    box-shadow: 0 0 0 4px rgba(69, 196, 119, 0.13);
+}
+
+.toolbar-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 13px;
+    border-top: 1px solid #2b3744;
+}
+
+.toolbar-group h2 {
+    margin: 0;
+    color: #8fa1b4;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: .08em;
+}
+
+.sidebar-field {
+    display: grid;
+    grid-template-columns: 46px minmax(0, 1fr);
+    align-items: center;
+    gap: 8px;
+    color: #aebbc8;
+    font-size: 11px;
+}
+
+.sidebar-field .text-input,
+.mirror-sidebar .mirror-text-input {
+    width: 100%;
+    height: 32px;
+    border-color: #344353;
+    background: #10171f;
+    color: #edf3f8;
+    font-size: 12px;
+}
+
+.shortcut-grid,
+.sidebar-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+}
+
+.mirror-sidebar .btn:not(.btn-danger) {
+    border-color: #344353;
+    background: #202b37;
+    color: #d8e1ea;
+}
+
+.mirror-sidebar .btn:hover:not(:disabled):not(.btn-danger) {
+    border-color: #50647a;
+    background: #293746;
+    color: #fff;
+}
+
+.mirror-text-input {
+    min-width: 0;
+}
+
+.text-send-group .btn,
+.stop-mirror-button {
+    width: 100%;
+}
+
+.sidebar-error {
+    margin: 0;
+    padding: 9px;
+    border-radius: 6px;
+    background: rgba(211, 62, 62, .12);
+    font-size: 11px;
+    line-height: 1.45;
+}
+
+.stop-mirror-button {
+    flex: 0 0 auto;
+    margin-top: auto;
+}
+
+/* actions 行内与按钮并排的断线原因文案：垂直居中，不随默认 stretch 拉伸 */
+.disconnect-reason {
+    align-self: center;
+}
+
+@media (max-width: 720px) {
+    .is-mirroring .content {
+        padding: 7px;
+    }
+
+    .mirror-workspace {
+        gap: 7px;
+    }
+
+    .mirror-sidebar {
+        flex-basis: 178px;
+        gap: 11px;
+        padding: 12px;
+    }
+
+    .sidebar-actions {
+        grid-template-columns: 1fr;
+    }
+}
+</style>
