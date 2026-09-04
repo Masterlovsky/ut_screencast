@@ -1,2 +1,607 @@
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __commonJS = (cb, mod) => function __require() {
+  try {
+    return mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports;
+  } catch (e) {
+    throw mod = 0, e;
+  }
+};
+
+// src/preload/scrcpyServer.cjs
+var require_scrcpyServer = __commonJS({
+  "src/preload/scrcpyServer.cjs"(exports2, module2) {
+    var path2 = require("node:path");
+    var SCRCPY_VERSION2 = "4.1";
+    var SCRCPY_SERVER_REMOTE_PATH2 = "/data/local/tmp/scrcpy-server";
+    function formatScid(scid) {
+      if (!Number.isInteger(scid) || scid < -1 || scid > 2147483647) {
+        throw new RangeError("scrcpy scid must be -1 or a 31-bit non-negative integer");
+      }
+      return scid === -1 ? "-1" : scid.toString(16).padStart(8, "0");
+    }
+    function buildSocketName2(scid = -1) {
+      return scid === -1 ? "scrcpy" : "scrcpy_" + formatScid(scid);
+    }
+    function buildServerArgs2({ maxSize = 0, maxFps = 0, videoBitRate = 8e6, scid = -1 } = {}) {
+      const args = [
+        SCRCPY_VERSION2,
+        "video_codec=h264",
+        "audio=false",
+        "tunnel_forward=true",
+        "stay_awake=true",
+        "clipboard_autosync=false",
+        // 插件会缓存已推送状态并在同一生命周期内反复重启画质；禁止 server 退出时删掉自身 jar。
+        "cleanup=false",
+        `scid=${formatScid(scid)}`,
+        "log_level=info",
+        "send_device_meta=true",
+        "send_frame_meta=true",
+        "send_stream_meta=true",
+        "send_dummy_byte=true",
+        `video_bit_rate=${Math.round(videoBitRate)}`
+      ];
+      if (maxSize > 0) args.push(`max_size=${Math.round(maxSize)}`);
+      if (maxFps > 0) args.push(`max_fps=${Math.round(maxFps)}`);
+      return args;
+    }
+    function resolveServerPath2(preloadDir) {
+      return path2.join(preloadDir, "..", "scrcpy", "scrcpy-server");
+    }
+    module2.exports = {
+      SCRCPY_VERSION: SCRCPY_VERSION2,
+      SCRCPY_SERVER_REMOTE_PATH: SCRCPY_SERVER_REMOTE_PATH2,
+      buildServerArgs: buildServerArgs2,
+      buildSocketName: buildSocketName2,
+      formatScid,
+      resolveServerPath: resolveServerPath2
+    };
+  }
+});
+
 // src/preload/services.js
-window.services = {};
+var fs = require("node:fs");
+var path = require("node:path");
+var os = require("node:os");
+var net = require("node:net");
+var { spawn } = require("node:child_process");
+var ipcRenderer = null;
+try {
+  ({ ipcRenderer } = require("electron"));
+} catch (_) {
+}
+var {
+  SCRCPY_VERSION,
+  SCRCPY_SERVER_REMOTE_PATH,
+  buildServerArgs,
+  buildSocketName,
+  resolveServerPath
+} = require_scrcpyServer();
+var activeProcesses = /* @__PURE__ */ new Set();
+function throwIfAborted(signal) {
+  if (signal && signal.aborted) {
+    throw new Error("Aborted");
+  }
+}
+var mirrorSession = null;
+var mirrorStarting = false;
+function findFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, "127.0.0.1", () => {
+      const port = srv.address().port;
+      srv.close(() => resolve(port));
+    });
+    srv.on("error", reject);
+  });
+}
+function stopMirrorSessionInternal() {
+  const session = mirrorSession;
+  if (!session) return;
+  mirrorSession = null;
+  if (session.onAbort && session.signal) {
+    try {
+      session.signal.removeEventListener("abort", session.onAbort);
+    } catch (e) {
+    }
+  }
+  try {
+    session.videoSocket?.destroy();
+  } catch (e) {
+  }
+  try {
+    session.controlSocket?.destroy();
+  } catch (e) {
+  }
+  try {
+    session.serverProcess?.kill();
+  } catch (e) {
+  }
+  activeProcesses.delete(session.serverProcess);
+  if (session.port) {
+    spawnAsync("adb", ["forward", "--remove", "tcp:" + session.port], {}, null, null);
+  }
+  if (session.recordStream) {
+    try {
+      session.recordStream.end();
+    } catch (e) {
+    }
+    session.recordStream = null;
+  }
+}
+async function stopMirrorSessionAndWait() {
+  const session = mirrorSession;
+  if (!session) return;
+  const proc = session.serverProcess;
+  const processClosed = proc && proc.exitCode == null && proc.signalCode == null ? new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, 2e3);
+    proc.once("close", finish);
+    proc.once("error", finish);
+  }) : Promise.resolve();
+  stopMirrorSessionInternal();
+  await processClosed;
+  await new Promise((resolve) => setTimeout(resolve, 120));
+}
+function teardownMirror(reason) {
+  if (!mirrorSession) return;
+  const cb = mirrorSession.onEnded;
+  stopMirrorSessionInternal();
+  if (typeof cb === "function") cb(reason);
+}
+function killAllProcesses() {
+  stopMirrorSessionInternal();
+  for (const proc of activeProcesses) {
+    try {
+      proc.kill();
+    } catch (e) {
+    }
+  }
+  activeProcesses.clear();
+}
+function spawnAsync(cmd, args, opts, onLog, signal, stdinInput) {
+  return new Promise((resolve) => {
+    if (signal && signal.aborted) {
+      return resolve({ code: -1, stdout: "", stderr: "Aborted" });
+    }
+    const hasStdinInput = typeof stdinInput === "string";
+    const proc = spawn(cmd, args, {
+      stdio: [hasStdinInput ? "pipe" : "ignore", "pipe", "pipe"],
+      ...opts
+    });
+    let stdout = "";
+    let stderr = "";
+    proc.stdout.setEncoding("utf-8");
+    proc.stdout.on("data", (d) => {
+      stdout += d;
+    });
+    proc.stderr.setEncoding("utf-8");
+    proc.stderr.on("data", (d) => {
+      stderr += d;
+      if (onLog) onLog(d);
+    });
+    if (hasStdinInput && proc.stdin) {
+      proc.stdin.on("error", () => {
+      });
+      proc.stdin.end(stdinInput, "utf-8");
+    }
+    activeProcesses.add(proc);
+    proc.on("close", () => {
+      activeProcesses.delete(proc);
+    });
+    proc.on("close", (code) => resolve({ code, stdout, stderr }));
+    proc.on("error", (err) => {
+      activeProcesses.delete(proc);
+      resolve({ code: -1, stdout: "", stderr: err.message });
+    });
+    if (signal) {
+      const onAbort = () => {
+        proc.kill();
+        activeProcesses.delete(proc);
+        resolve({ code: -1, stdout, stderr: "Aborted" });
+      };
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+        proc.on("close", () => {
+          signal.removeEventListener("abort", onAbort);
+        });
+      }
+    }
+  });
+}
+async function getAdbDevices(onLog, signal) {
+  const listResult = await spawnAsync("adb", ["devices"], {}, onLog, signal);
+  if (listResult.code !== 0) {
+    throw new Error(listResult.stderr || "adb devices failed");
+  }
+  const lines = listResult.stdout.trim().split("\n");
+  const devices = [];
+  for (let i = 1; i < lines.length; i++) {
+    const parts = lines[i].trim().split(/\s+/);
+    if (parts.length >= 2 && parts[1] === "device") {
+      devices.push(parts[0]);
+    }
+  }
+  return devices;
+}
+async function getDeviceInfo(device, onLog, signal) {
+  const info = {
+    id: device,
+    model: "",
+    name: "",
+    androidVersion: ""
+  };
+  try {
+    const modelResult = await spawnAsync(
+      "adb",
+      ["-s", device, "shell", "getprop ro.product.model"],
+      {},
+      null,
+      signal
+    );
+    info.model = modelResult.stdout.trim();
+  } catch (e) {
+  }
+  try {
+    const nameResult = await spawnAsync(
+      "adb",
+      ["-s", device, "shell", "getprop ro.product.device"],
+      {},
+      null,
+      signal
+    );
+    info.name = nameResult.stdout.trim();
+  } catch (e) {
+  }
+  try {
+    const versionResult = await spawnAsync(
+      "adb",
+      ["-s", device, "shell", "getprop ro.build.version.release"],
+      {},
+      null,
+      signal
+    );
+    info.androidVersion = versionResult.stdout.trim();
+  } catch (e) {
+  }
+  info.displayName = info.model || info.name || device;
+  return info;
+}
+window.services = {
+  getPreloadPath() {
+    return __filename;
+  },
+  onMirrorWindowSizeRequest(callback) {
+    if (!ipcRenderer || typeof callback !== "function") return () => {
+    };
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on("mirror-window-size", listener);
+    return () => ipcRenderer.removeListener("mirror-window-size", listener);
+  },
+  // 区分「未安装 adb」与「无设备连接」：跑一次 adb version，供 UI 显示安装引导。
+  async checkAdbAvailable() {
+    const result = await spawnAsync("adb", ["version"], {}, null, null);
+    const available = result.code === 0 && /android/i.test(result.stdout);
+    return {
+      code: 0,
+      available,
+      detail: available ? result.stdout.split("\n")[0].trim() : (result.stderr || "").trim() || "adb \u4E0D\u53EF\u7528"
+    };
+  },
+  async getConnectedDevices(onLog, signal) {
+    try {
+      const deviceIds = await getAdbDevices(onLog, signal);
+      const devices = await Promise.all(
+        deviceIds.map((id) => getDeviceInfo(id, onLog, signal))
+      );
+      throwIfAborted(signal);
+      return { code: 0, devices };
+    } catch (e) {
+      return { code: 1, devices: [], error: e.message };
+    }
+  },
+  async startScreenMirror(device, options, onVideoData, onEnded, onLog, signal) {
+    const log = typeof onLog === "function" ? onLog : () => {
+    };
+    const push = typeof onVideoData === "function" ? onVideoData : () => {
+    };
+    if (mirrorStarting) return { code: 1, error: "\u6295\u5C4F\u6B63\u5728\u542F\u52A8\u4E2D" };
+    mirrorStarting = true;
+    try {
+      if (mirrorSession) await stopMirrorSessionAndWait();
+      const serverPath = resolveServerPath(__dirname);
+      if (!fs.existsSync(serverPath)) {
+        return { code: 1, error: "\u672A\u627E\u5230 scrcpy-server: " + serverPath };
+      }
+      const jarSize = fs.statSync(serverPath).size;
+      const realServerPath = path.join(os.tmpdir(), "scrcpy-server-" + SCRCPY_VERSION);
+      if (!fs.existsSync(realServerPath) || fs.statSync(realServerPath).size !== jarSize) {
+        try {
+          fs.writeFileSync(realServerPath, fs.readFileSync(serverPath));
+        } catch (e) {
+          return { code: 1, error: "\u91CA\u653E scrcpy-server \u5230\u4E34\u65F6\u76EE\u5F55\u5931\u8D25: " + e.message };
+        }
+      }
+      globalThis.__mirrorPushedKeys ||= /* @__PURE__ */ new Set();
+      const pushKey = device + ":" + jarSize;
+      if (!globalThis.__mirrorPushedKeys.has(pushKey)) {
+        log("[mirror] pushing scrcpy-server...\n");
+        const pushResult = await spawnAsync(
+          "adb",
+          ["-s", device, "push", realServerPath, SCRCPY_SERVER_REMOTE_PATH],
+          {},
+          log,
+          signal
+        );
+        if (pushResult.code !== 0) {
+          return { code: 1, error: "push scrcpy-server \u5931\u8D25: " + (pushResult.stderr || "").trim() };
+        }
+        globalThis.__mirrorPushedKeys.add(pushKey);
+      }
+      const scid = Math.floor(Math.random() * 2147483648);
+      const socketName = buildSocketName(scid);
+      const port = await findFreePort();
+      const fwd = await spawnAsync(
+        "adb",
+        ["-s", device, "forward", "tcp:" + port, "localabstract:" + socketName],
+        {},
+        log,
+        signal
+      );
+      if (fwd.code !== 0) {
+        return { code: 1, error: "adb forward \u5931\u8D25: " + (fwd.stderr || "").trim() };
+      }
+      const args = buildServerArgs({ ...options || {}, scid });
+      const serverProcess = spawn(
+        "adb",
+        [
+          "-s",
+          device,
+          "shell",
+          "CLASSPATH=" + SCRCPY_SERVER_REMOTE_PATH,
+          "app_process",
+          "/",
+          "com.genymobile.scrcpy.Server",
+          ...args
+        ],
+        { stdio: ["ignore", "pipe", "pipe"], windowsHide: true }
+      );
+      activeProcesses.add(serverProcess);
+      let serverErr = "";
+      serverProcess.stdout.setEncoding("utf8");
+      serverProcess.stderr.setEncoding("utf8");
+      serverProcess.stdout.on("data", (d) => {
+        serverErr += d;
+        log(d);
+      });
+      serverProcess.stderr.on("data", (d) => {
+        serverErr += d;
+        log(d);
+      });
+      serverProcess.on("error", () => {
+        activeProcesses.delete(serverProcess);
+      });
+      const connectSocket = () => new Promise((resolve, reject) => {
+        const sock = net.connect(port, "127.0.0.1");
+        const timer = setTimeout(() => {
+          sock.destroy();
+          reject(new Error("connect timeout"));
+        }, 1e4);
+        sock.once("connect", () => {
+          clearTimeout(timer);
+          resolve(sock);
+        });
+        sock.once("error", (e) => {
+          clearTimeout(timer);
+          reject(e);
+        });
+      });
+      const connectServerSockets = async () => {
+        for (let i = 0; i < 40; i++) {
+          let video, control;
+          const pendingVideoChunks = [];
+          const collectVideo = (chunk) => pendingVideoChunks.push(chunk);
+          try {
+            video = await connectSocket();
+            video.on("data", collectVideo);
+          } catch (e) {
+            try {
+              video?.destroy();
+            } catch (x) {
+            }
+            await new Promise((r) => setTimeout(r, 150));
+            continue;
+          }
+          const verdict = await new Promise((resolve) => {
+            let done = false;
+            const fin = (v) => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              video.off("data", onReady);
+              video.off("close", onClosed);
+              video.off("error", onClosed);
+              resolve(v);
+            };
+            const timer = setTimeout(() => fin("timeout"), 1500);
+            const onReady = () => fin("ready");
+            const onClosed = () => fin("closed");
+            video.once("data", onReady);
+            video.once("close", onClosed);
+            video.once("error", onClosed);
+            if (pendingVideoChunks.length) fin("ready");
+          });
+          if (verdict !== "ready") {
+            try {
+              video.destroy();
+            } catch (x) {
+            }
+            await new Promise((r) => setTimeout(r, 120));
+            continue;
+          }
+          try {
+            control = await connectSocket();
+            control.on("data", () => {
+            });
+          } catch (e) {
+            try {
+              video.destroy();
+            } catch (x) {
+            }
+            try {
+              control?.destroy();
+            } catch (x) {
+            }
+            await new Promise((r) => setTimeout(r, 120));
+            continue;
+          }
+          const forwardVideo = (chunk) => {
+            push(new Uint8Array(chunk));
+            if (mirrorSession?.recordStream) mirrorSession.recordStream.write(chunk);
+          };
+          video.off("data", collectVideo);
+          for (const chunk of pendingVideoChunks) forwardVideo(chunk);
+          video.on("data", forwardVideo);
+          return { videoSocket: video, controlSocket: control };
+        }
+        throw new Error("connect retries exhausted");
+      };
+      let videoSocket, controlSocket;
+      try {
+        ({ videoSocket, controlSocket } = await connectServerSockets());
+      } catch (e) {
+        try {
+          videoSocket?.destroy();
+        } catch (x) {
+        }
+        serverProcess.kill();
+        activeProcesses.delete(serverProcess);
+        spawnAsync("adb", ["forward", "--remove", "tcp:" + port], {}, null, null);
+        const detail = serverErr.trim().split("\n").pop();
+        return { code: 1, error: "\u8FDE\u63A5 scrcpy \u5931\u8D25: " + e.message + (detail ? "\uFF1B" + detail : "") };
+      }
+      mirrorSession = {
+        device,
+        port,
+        serverProcess,
+        videoSocket,
+        controlSocket,
+        onEnded,
+        screenPoweredOff: false,
+        recordStream: null,
+        onAbort: null,
+        signal: null
+      };
+      const session = mirrorSession;
+      serverProcess.on("close", () => {
+        activeProcesses.delete(serverProcess);
+        if (mirrorSession === session) {
+          teardownMirror("server-exited" + (serverErr ? ": " + serverErr.trim().split("\n").pop() : ""));
+        }
+      });
+      videoSocket.once("close", () => {
+        if (mirrorSession === session) teardownMirror("video-socket-closed");
+      });
+      controlSocket.once("close", () => {
+        if (mirrorSession === session) teardownMirror("control-socket-closed");
+      });
+      if (signal) {
+        const onAbort = () => {
+          if (mirrorSession === session) stopMirrorSessionInternal();
+        };
+        if (signal.aborted) {
+          onAbort();
+          return { code: 1, error: "\u5DF2\u53D6\u6D88" };
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+        session.onAbort = onAbort;
+        session.signal = signal;
+      }
+      log("[mirror] session established on port " + port + "\n");
+      return { code: 0, port };
+    } finally {
+      mirrorStarting = false;
+    }
+  },
+  sendMirrorControl(u8) {
+    const session = mirrorSession;
+    if (!session) return false;
+    if (u8 && u8[0] === 10 && u8.length === 2) session.screenPoweredOff = u8[1] === 0;
+    const sock = session.controlSocket;
+    if (!sock || sock.destroyed) return false;
+    return sock.write(Buffer.from(u8));
+  },
+  async stopScreenMirror() {
+    const session = mirrorSession;
+    if (session?.screenPoweredOff) {
+      const powerOn = Uint8Array.of(10, 1);
+      await new Promise((resolve) => {
+        let settled = false;
+        const fin = () => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        };
+        setTimeout(fin, 500);
+        try {
+          session.controlSocket?.write(Buffer.from(powerOn), fin);
+        } catch (e) {
+          fin();
+        }
+      });
+    }
+    if (mirrorSession === session) await stopMirrorSessionAndWait();
+    return { code: 0 };
+  },
+  async startMirrorRecording() {
+    const session = mirrorSession;
+    if (!session) return { code: 1, error: "\u6295\u5C4F\u672A\u542F\u52A8" };
+    if (session.recordStream) return { code: 1, error: "\u5DF2\u5728\u5F55\u5236\u4E2D" };
+    const file = path.join(os.tmpdir(), "softbus-mirror-" + Date.now() + ".h264");
+    const stream = fs.createWriteStream(file);
+    stream.on("error", () => {
+      try {
+        stream.destroy();
+      } catch (e) {
+      }
+    });
+    session.recordStream = stream;
+    session.recordFilePath = file;
+    return { code: 0, path: file };
+  },
+  async stopMirrorRecording() {
+    const session = mirrorSession;
+    const stream = session?.recordStream;
+    if (!stream) return { code: 1, error: "\u672A\u5728\u5F55\u5236" };
+    session.recordStream = null;
+    await new Promise((resolve) => {
+      if (stream.destroyed) return resolve();
+      stream.once("close", resolve);
+      stream.end();
+    });
+    return { code: 0, path: session.recordFilePath };
+  },
+  async writeMirrorFile(pathStr, u8) {
+    await fs.promises.writeFile(pathStr, u8);
+    return { code: 0 };
+  },
+  async deleteTempFile(pathStr) {
+    const norm = path.resolve(pathStr);
+    if (!norm.startsWith(path.join(os.tmpdir(), "softbus-mirror-"))) {
+      return { code: 1, error: "refuse to delete non-mirror temp file" };
+    }
+    await fs.promises.rm(norm, { force: true });
+    return { code: 0 };
+  },
+  killAll() {
+    killAllProcesses();
+  }
+};
