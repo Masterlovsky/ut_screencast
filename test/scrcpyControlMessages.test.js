@@ -58,9 +58,26 @@ test("scrollToI16 边界", () => {
 test("触控板纵向滚动映射到相反的 Android 滚动方向", () => {
     assert.equal(wheelDeltaToScrollTicks(100), -1);
     assert.equal(wheelDeltaToScrollTicks(-100), 1);
-    assert.equal(wheelDeltaToScrollTicks(12), -1);
+    assert.equal(wheelDeltaToScrollTicks(12), -0.12);
     assert.equal(wheelDeltaToScrollTicks(1000), -3);
     assert.equal(wheelDeltaToScrollTicks(0), 0);
+});
+
+test("触控板横向滚动保留小数精度并使用与纵轴相反的方向", () => {
+    const hScroll = -wheelDeltaToScrollTicks(25);
+    const msg = encodeScrollEvent({
+        x: 540, y: 1200, screenWidth: 1080, screenHeight: 2400,
+        hScroll, vScroll: 0,
+    });
+    const dv = new DataView(msg.buffer, msg.byteOffset, msg.byteLength);
+    assert.equal(hScroll, 0.25);
+    assert.equal(dv.getInt16(13), 512);
+    assert.equal(dv.getInt16(15), 0);
+});
+
+test("行和页面模式滚轮增量会归一化", () => {
+    assert.equal(wheelDeltaToScrollTicks(3, 1), -1);
+    assert.equal(wheelDeltaToScrollTicks(-1, 2), 1);
 });
 
 test("pressureToU16 边界", () => {

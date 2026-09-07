@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue"
 import { useTaskRunner } from "../composables/useTaskRunner.js";
 import Statusbar from "../components/Statusbar.vue";
 import LogPanel from "../components/LogPanel.vue";
+import AppSelect from "../components/AppSelect.vue";
 import "../styles/common.css";
 import { createVideoStreamParser } from "../utils/scrcpy/streamParser.js";
 import { createMirrorDecoder } from "./videoDecoder.js";
@@ -26,6 +27,7 @@ const { status, statusText, output, onLog, reset, clearOutput } = useTaskRunner(
     statusTextMap: { idle: "未连接", running: "投屏中", success: "已停止", error: "异常" },
 });
 const mirroring = ref(false);
+const sidebarCollapsed = ref(false);
 // 首次启动需推送 scrcpy-server（数秒窗口），期间禁止重复点击开始
 const starting = ref(false);
 // 最近一次意外断开的原因（onEnded 写入，重连成功后清空）；空串 = 无断开
@@ -36,6 +38,13 @@ const badgeStatusText = computed(() => (mirroring.value ? "投屏中" : statusTe
 
 const devices = ref<any[]>([]);
 const selectedDevice = ref(props.initialDevice);
+const deviceOptions = computed(() => [
+    { label: "请选择设备", value: "" },
+    ...devices.value.map((device) => ({
+        label: `${device.displayName}（${device.id}）`,
+        value: device.id,
+    })),
+]);
 const isSearching = ref(false);
 const searchError = ref("");
 // adb 缺失时显示安装引导卡片（区别于「无设备连接」的普通提示）
@@ -47,12 +56,28 @@ const activePointers = new Map();
 const webCodecsSupported = typeof VideoDecoder !== "undefined";
 let parser: { push: (b: Uint8Array) => void } | null = null;
 let decoder: ReturnType<typeof createMirrorDecoder> | null = null;
-let viewerWindow: any = null;
+// 一个入口页可以同时创建多个投屏窗口；每台设备只保留一个窗口实例。
+const viewerWindows = new Map<string, any>();
+const viewerSidebarStates = new Map<string, boolean>();
 let removeWindowSizeListener: null | (() => void) = null;
 let lastReportedVideoSize = "";
 
-const fitMirrorWindowToVideo = (size: { width?: number; height?: number }) => {
+const fitMirrorWindowToVideo = (size: {
+    device?: string;
+    width?: number;
+    height?: number;
+    sidebarCollapsed?: boolean;
+}) => {
+    const device = String(size?.device || "");
+    const viewerWindow = device
+        ? viewerWindows.get(device)
+        : viewerWindows.size === 1 ? viewerWindows.values().next().value : null;
     if (!viewerWindow || viewerWindow.isDestroyed?.()) return;
+    const sidebarStateChanged = typeof size?.sidebarCollapsed === "boolean"
+        && viewerSidebarStates.get(device) !== size.sidebarCollapsed;
+    if (typeof size?.sidebarCollapsed === "boolean") {
+        viewerSidebarStates.set(device, size.sidebarCollapsed);
+    }
     const videoWidth = Number(size?.width);
     const videoHeight = Number(size?.height);
     if (!(videoWidth > 0 && videoHeight > 0)) return;
@@ -65,15 +90,19 @@ const fitMirrorWindowToVideo = (size: { width?: number; height?: number }) => {
     const [contentWidth, contentHeight] = viewerWindow.getContentSize();
     const frameWidth = Math.max(0, outerWidth - contentWidth);
 
-    // 投屏态内容：左右各 10px + 10px 间距 + 218px 侧栏；画面按视频比例占满可用高度。
-    const layoutWidth = 248;
+    // 收起时只保留内容边距，展开时将 218px 工具栏追加到画面区域右侧。
+    const layoutWidth = size.sidebarCollapsed ? 20 : 248;
     const stageHeight = Math.max(320, contentHeight - 20);
     const idealContentWidth = Math.round(stageHeight * videoWidth / videoHeight + layoutWidth);
     const minWidth = Math.min(area.width, 568);
     const maxWidth = Math.max(minWidth, Math.floor(area.width * 0.96));
     const targetWidth = Math.min(maxWidth, Math.max(minWidth, idealContentWidth + frameWidth));
     const targetHeight = Math.min(outerHeight, area.height);
-    const x = Math.round(area.x + (area.width - targetWidth) / 2);
+    // 工具栏切换时固定投屏画面的左边缘，让工具栏向窗口右侧展开；首次连接仍居中。
+    const centeredX = Math.round(area.x + (area.width - targetWidth) / 2);
+    const x = sidebarStateChanged
+        ? Math.max(area.x, Math.min(bounds.x, area.x + area.width - targetWidth))
+        : centeredX;
     const y = Math.round(area.y + (area.height - targetHeight) / 2);
 
     viewerWindow.setSize(targetWidth, targetHeight);
@@ -83,20 +112,31 @@ const fitMirrorWindowToVideo = (size: { width?: number; height?: number }) => {
 const reportVideoSize = (size: { width: number; height: number }) => {
     sessionMeta.value = size;
     if (!props.standalone || !window.utools?.sendToParent) return;
-    const sizeKey = `${size.width}x${size.height}`;
+    const sizeKey = `${size.width}x${size.height}:${sidebarCollapsed.value ? "collapsed" : "expanded"}`;
     if (sizeKey === lastReportedVideoSize) return;
     lastReportedVideoSize = sizeKey;
-    window.utools.sendToParent("mirror-window-size", size);
+    window.utools.sendToParent("mirror-window-size", {
+        device: selectedDevice.value,
+        sidebarCollapsed: sidebarCollapsed.value,
+        ...size,
+    });
 };
+
+watch(sidebarCollapsed, () => {
+    if (!props.standalone || !sessionMeta.value) return;
+    reportVideoSize(sessionMeta.value);
+});
 
 const openMirrorWindow = () => {
     if (!window.utools?.createBrowserWindow) {
         searchError.value = "当前环境不支持独立投屏窗口";
         return;
     }
-    if (viewerWindow && !viewerWindow.isDestroyed?.()) {
-        viewerWindow.show();
-        viewerWindow.moveTop?.();
+    const device = selectedDevice.value;
+    const existingWindow = viewerWindows.get(device);
+    if (existingWindow && !existingWindow.isDestroyed?.()) {
+        existingWindow.show();
+        existingWindow.moveTop?.();
         return;
     }
     const display = window.utools.getDisplayNearestPoint(window.utools.getCursorScreenPoint());
@@ -106,14 +146,15 @@ const openMirrorWindow = () => {
     const width = Math.min(area.width, Math.max(680, Math.floor(height * 0.72)));
     const x = Math.round(area.x + (area.width - width) / 2);
     const y = Math.round(area.y + (area.height - height) / 2);
-    const params = new URLSearchParams({ view: "screenMirror", device: selectedDevice.value });
+    const params = new URLSearchParams({ view: "screenMirror", device });
     const url = window.utools.isDev()
         ? `${window.location.origin}${window.location.pathname}?${params}`
         : `index.html?${params}`;
-    removeWindowSizeListener?.();
-    removeWindowSizeListener = window.services.onMirrorWindowSizeRequest?.(fitMirrorWindowToVideo) || null;
-    viewerWindow = window.utools.createBrowserWindow(url, {
-        title: `安卓投屏 - ${selectedDevice.value}`,
+    if (!removeWindowSizeListener) {
+        removeWindowSizeListener = window.services.onMirrorWindowSizeRequest?.(fitMirrorWindowToVideo) || null;
+    }
+    const viewerWindow = window.utools.createBrowserWindow(url, {
+        title: `安卓投屏 - ${device}`,
         width, height, x, y,
         show: false,
         frame: true,
@@ -125,13 +166,19 @@ const openMirrorWindow = () => {
             zoomFactor: 1,
         },
     }, () => {
-        viewerWindow?.show();
-        viewerWindow?.moveTop?.();
+        const currentWindow = viewerWindows.get(device);
+        currentWindow?.show();
+        currentWindow?.moveTop?.();
     });
+    viewerWindows.set(device, viewerWindow);
+    viewerSidebarStates.set(device, false);
     viewerWindow.on?.("closed", () => {
-        viewerWindow = null;
-        removeWindowSizeListener?.();
-        removeWindowSizeListener = null;
+        if (viewerWindows.get(device) === viewerWindow) viewerWindows.delete(device);
+        viewerSidebarStates.delete(device);
+        if (!viewerWindows.size) {
+            removeWindowSizeListener?.();
+            removeWindowSizeListener = null;
+        }
     });
 };
 
@@ -389,11 +436,13 @@ const onWheel = (e) => {
     const point = toDevicePoint(e);
     if (!point) return;
     const { x, y } = point;
-    // 反转 DOM wheel 方向，使触控板双指手势像直接拖动手机内容一样自然。
-    const ticks = wheelDeltaToScrollTicks(e.deltaY);
+    // 同时传递触控板的横、纵两个轴，并保留高精度小数增量；鼠标滚轮仍只有纵轴。
+    // Chromium 横向触控板增量与 Android HSCROLL 的直觉方向一致，无需使用纵轴的反向映射。
+    const hScroll = -wheelDeltaToScrollTicks(e.deltaX, e.deltaMode);
+    const vScroll = wheelDeltaToScrollTicks(e.deltaY, e.deltaMode);
     send(encodeScrollEvent({
         x, y, screenWidth: sessionMeta.value.width, screenHeight: sessionMeta.value.height,
-        vScroll: ticks,
+        hScroll, vScroll,
     }));
 };
 
@@ -477,12 +526,8 @@ onBeforeUnmount(() => {
             <div v-show="!mirroring" class="config-section">
                 <div class="config-row">
                     <label class="field-label" for="mirror-device">目标设备</label>
-                    <select id="mirror-device" v-model="selectedDevice" class="text-input" :disabled="mirroring">
-                        <option value="" disabled>请选择设备</option>
-                        <option v-for="d in devices" :key="d.id" :value="d.id">
-                            {{ d.displayName }}（{{ d.id }}）
-                        </option>
-                    </select>
+                    <AppSelect id="mirror-device" v-model="selectedDevice" class="device-select"
+                        :options="deviceOptions" :disabled="mirroring || isSearching || !devices.length" />
                     <button class="btn btn-small" type="button" :disabled="isSearching || mirroring"
                         @click="searchDevices">{{ isSearching ? "搜索中..." : "刷新设备" }}</button>
                 </div>
@@ -502,8 +547,10 @@ onBeforeUnmount(() => {
                 </div>
                 <p v-else-if="searchError" class="error-text">{{ searchError }}</p>
                 <p v-else-if="devices.length === 0" class="hint">未发现设备，请确认 adb 连接后刷新</p>
+                <p v-else-if="!props.standalone" class="hint">每台设备会在独立窗口中投屏；可返回此处选择另一台设备继续打开。</p>
             </div>
-            <div v-if="props.standalone || mirroring" class="mirror-workspace">
+            <div v-if="props.standalone || mirroring" class="mirror-workspace"
+                :class="{ 'sidebar-collapsed': sidebarCollapsed }">
                 <div class="mirror-stage">
                     <canvas ref="canvasRef" class="mirror-canvas" tabindex="0"
                         @pointerdown="onPointerDown" @pointermove="onPointerMove"
@@ -512,7 +559,7 @@ onBeforeUnmount(() => {
                     <p v-if="!sessionMeta" class="hint mirror-placeholder">正在连接设备画面…</p>
                 </div>
 
-                <aside v-if="mirroring" class="mirror-sidebar" aria-label="投屏控制栏">
+                <aside v-if="mirroring && !sidebarCollapsed" class="mirror-sidebar" aria-label="投屏控制栏">
                     <div class="mirror-sidebar-head">
                         <div>
                             <span class="sidebar-eyebrow">投屏中</span>
@@ -578,6 +625,14 @@ onBeforeUnmount(() => {
                     <p v-if="searchError" class="error-text sidebar-error">{{ searchError }}</p>
                     <button class="btn btn-danger stop-mirror-button" type="button" @click="stopMirror">停止投屏</button>
                 </aside>
+                <button v-if="mirroring" class="sidebar-toggle" type="button"
+                    :class="{ 'is-collapsed': sidebarCollapsed }"
+                    :title="sidebarCollapsed ? '展开工具栏' : '收起工具栏'"
+                    :aria-label="sidebarCollapsed ? '展开右侧工具栏' : '收起右侧工具栏'"
+                    :aria-expanded="!sidebarCollapsed" @mousedown.prevent
+                    @click="sidebarCollapsed = !sidebarCollapsed">
+                    <span class="sidebar-toggle-chevron" aria-hidden="true"></span>
+                </button>
             </div>
             <div v-if="!mirroring" class="actions">
                 <span v-if="lastEndReason && !mirroring" class="error-text disconnect-reason">已断开：{{ lastEndReason }}</span>
@@ -625,12 +680,62 @@ onBeforeUnmount(() => {
     gap: 10px;
 }
 
+.device-select {
+    flex: 1 1 320px;
+    min-width: 0;
+}
+
 .mirror-workspace {
+    position: relative;
     display: flex;
     flex: 1 1 0;
     gap: 10px;
     min-width: 0;
     min-height: 320px;
+}
+
+.sidebar-toggle {
+    position: fixed;
+    z-index: 20;
+    top: 50%;
+    right: 0;
+    width: 28px;
+    height: 58px;
+    padding: 0;
+    border: 1px solid rgba(126, 158, 187, .48);
+    border-right: 0;
+    border-radius: 12px 0 0 12px;
+    background: linear-gradient(145deg, rgba(45, 61, 77, .96), rgba(20, 29, 38, .96));
+    color: #dbeaf5;
+    box-shadow: -5px 0 18px rgba(0, 0, 0, .3), inset 1px 0 rgba(255, 255, 255, .08);
+    backdrop-filter: blur(10px);
+    cursor: pointer;
+    transform: translateY(-50%);
+    transition: width .16s ease, border-color .16s ease, background .16s ease, color .16s ease;
+}
+
+.sidebar-toggle:hover,
+.sidebar-toggle:focus-visible {
+    width: 32px;
+    border-color: rgba(108, 184, 240, .8);
+    outline: none;
+    background: linear-gradient(145deg, #315675, #1d3549);
+    color: #fff;
+}
+
+.sidebar-toggle-chevron {
+    display: block;
+    width: 9px;
+    height: 9px;
+    margin: 0 auto;
+    border-top: 2px solid currentColor;
+    border-right: 2px solid currentColor;
+    transform: translateX(-2px) rotate(45deg);
+    transition: transform .2s ease;
+}
+
+.sidebar-toggle:not(.is-collapsed) .sidebar-toggle-chevron {
+    transform: translateX(2px) rotate(225deg);
 }
 
 .mirror-stage {

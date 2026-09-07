@@ -28,11 +28,15 @@ export function scrollToI16(scroll) {
     return Math.max(-32768, Math.min(32767, fixed));
 }
 
-// DOM wheel 的正方向表示手指向下移动；Android 注入滚动需要相反符号，
-// 才能让触控板双指手势表现为直接拖动手机内容。
-export function wheelDeltaToScrollTicks(deltaY) {
-    const ticks = Math.max(-3, Math.min(3, Math.round(deltaY / 100))) || Math.sign(deltaY);
-    return ticks === 0 ? 0 : -ticks;
+// DOM wheel 的正方向与 Android 注入滚动相反。保留触控板的小数精度，不能把
+// 每个高频小增量都强制放大成一个完整刻度，否则一次手势会连续翻动多个页面。
+export function wheelDeltaToScrollTicks(delta, deltaMode = 0) {
+    if (!Number.isFinite(delta) || delta === 0) return 0;
+    // WheelEvent: 0=像素、1=行、2=页。Chromium 下鼠标一格通常约为 100px。
+    const pixelDelta = deltaMode === 1
+        ? delta * (100 / 3)
+        : deltaMode === 2 ? delta * 100 : delta;
+    return Math.max(-3, Math.min(3, -pixelDelta / 100));
 }
 
 export function encodeInjectKeycode({ action, keycode, repeat = 0, metaState = 0 }) {
