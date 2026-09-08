@@ -24,7 +24,11 @@ bundled `public/preload/services.js` stays in sync.
 
 ## Runtime Dependencies
 
-- `adb` must be available in PATH (the UI shows a setup guide when missing).
+- adb is bundled in `public/adb/` (Windows x64 platform-tools); the preload
+  materializes it to `%TEMP%\ut-screencast-adb-<sizes>\` (asar-safe) and falls
+  back to PATH adb only if the bundled copy is missing/broken (UI shows a
+  setup guide then). To upgrade adb, replace the three files in `public/adb/`
+  — the size-signature temp dir auto-invalidates.
 - Devices must have USB debugging enabled.
 
 ## Architecture
@@ -46,6 +50,7 @@ bundled `public/preload/services.js` stays in sync.
 
 - Source: `src/preload/services.js` (bundled to `public/preload/services.js`)
 - `src/preload/scrcpyServer.cjs`: pure helpers for scrcpy-server args/paths.
+- `src/preload/adbBinary.cjs`: resolves/materializes the bundled adb (see below).
 
 Main `window.services` APIs:
 
@@ -58,7 +63,8 @@ Main `window.services` APIs:
 - `killAll()`
 
 `public/scrcpy/scrcpy-server` is the Apache-2.0 scrcpy server jar; keep
-`LICENSE-scrcpy` next to it for distribution compliance.
+`LICENSE-scrcpy` next to it for distribution compliance. Likewise keep
+`public/adb/LICENSE-adb.txt` next to the bundled platform-tools binaries.
 
 ## uTools Features
 

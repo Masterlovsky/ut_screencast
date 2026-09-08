@@ -17,8 +17,30 @@ const {
     buildSocketName,
     resolveServerPath,
 } = require("./scrcpyServer.cjs");
+const {
+    resolveBundledAdbDir,
+    materializeAdb,
+} = require("./adbBinary.cjs");
 
 const activeProcesses = new Set();
+
+let adbCommand = null;
+
+// 优先使用插件内置 adb（可能位于 asar 内，物化到 %TEMP% 后再执行）；
+// 内置缺失或物化失败时回退 PATH 中的 adb。同步且幂等，进程内只解析一次。
+function getAdbCommand() {
+    if (adbCommand) return adbCommand;
+    adbCommand = "adb";
+    try {
+        const bundledDir = resolveBundledAdbDir(__dirname);
+        if (fs.existsSync(path.join(bundledDir, "adb.exe"))) {
+            adbCommand = materializeAdb(bundledDir, os.tmpdir());
+        }
+    } catch (e) {
+        // 内置 adb 不可用（文件缺失/磁盘满等）：保持回退 PATH
+    }
+    return adbCommand;
+}
 
 function throwIfAborted(signal) {
     if (signal && signal.aborted) {
@@ -55,7 +77,7 @@ function stopMirrorSessionInternal() {
     activeProcesses.delete(session.serverProcess);
     if (session.port) {
         // 尽力而为，失败不影响退出
-        spawnAsync("adb", ["forward", "--remove", "tcp:" + session.port], {}, null, null);
+        spawnAsync(getAdbCommand(), ["forward", "--remove", "tcp:" + session.port], {}, null, null);
     }
     if (session.recordStream) {
         try { session.recordStream.end(); } catch (e) { /* ignore */ }
@@ -169,7 +191,7 @@ function spawnAsync(cmd, args, opts, onLog, signal, stdinInput) {
 
 // Get the list of connected adb devices.
 async function getAdbDevices(onLog, signal) {
-    const listResult = await spawnAsync("adb", ["devices"], {}, onLog, signal);
+    const listResult = await spawnAsync(getAdbCommand(), ["devices"], {}, onLog, signal);
     if (listResult.code !== 0) {
         throw new Error(listResult.stderr || "adb devices failed");
     }
@@ -196,7 +218,7 @@ async function getDeviceInfo(device, onLog, signal) {
     try {
         // Get the device model.
         const modelResult = await spawnAsync(
-            "adb",
+            getAdbCommand(),
             ["-s", device, "shell", "getprop ro.product.model"],
             {},
             null,
@@ -210,7 +232,7 @@ async function getDeviceInfo(device, onLog, signal) {
     try {
         // Get the device name.
         const nameResult = await spawnAsync(
-            "adb",
+            getAdbCommand(),
             ["-s", device, "shell", "getprop ro.product.device"],
             {},
             null,
@@ -224,7 +246,7 @@ async function getDeviceInfo(device, onLog, signal) {
     try {
         // Get the Android version.
         const versionResult = await spawnAsync(
-            "adb",
+            getAdbCommand(),
             ["-s", device, "shell", "getprop ro.build.version.release"],
             {},
             null,
@@ -252,13 +274,15 @@ window.services = {
         ipcRenderer.on("mirror-window-size", listener);
         return () => ipcRenderer.removeListener("mirror-window-size", listener);
     },
-    // 区分「未安装 adb」与「无设备连接」：跑一次 adb version，供 UI 显示安装引导。
+    // 区分「adb 不可用」与「无设备连接」：跑一次 adb version，供 UI 显示引导。
     async checkAdbAvailable() {
-        const result = await spawnAsync("adb", ["version"], {}, null, null);
+        const cmd = getAdbCommand();
+        const result = await spawnAsync(cmd, ["version"], {}, null, null);
         const available = result.code === 0 && /android/i.test(result.stdout);
         return {
             code: 0,
             available,
+            source: cmd === "adb" ? "path" : "bundled",
             detail: available
                 ? result.stdout.split("\n")[0].trim()
                 : (result.stderr || "").trim() || "adb 不可用",
@@ -307,7 +331,7 @@ window.services = {
             if (!globalThis.__mirrorPushedKeys.has(pushKey)) {
                 log("[mirror] pushing scrcpy-server...\n");
                 const pushResult = await spawnAsync(
-                    "adb", ["-s", device, "push", realServerPath, SCRCPY_SERVER_REMOTE_PATH],
+                    getAdbCommand(), ["-s", device, "push", realServerPath, SCRCPY_SERVER_REMOTE_PATH],
                     {}, log, signal);
                 if (pushResult.code !== 0) {
                     return { code: 1, error: "push scrcpy-server 失败: " + (pushResult.stderr || "").trim() };
@@ -321,7 +345,7 @@ window.services = {
             const socketName = buildSocketName(scid);
             const port = await findFreePort();
             const fwd = await spawnAsync(
-                "adb", ["-s", device, "forward", "tcp:" + port, "localabstract:" + socketName],
+                getAdbCommand(), ["-s", device, "forward", "tcp:" + port, "localabstract:" + socketName],
                 {}, log, signal);
             if (fwd.code !== 0) {
                 return { code: 1, error: "adb forward 失败: " + (fwd.stderr || "").trim() };
@@ -330,7 +354,7 @@ window.services = {
             // 3. 启动 server 进程
             const args = buildServerArgs({ ...(options || {}), scid });
             const serverProcess = spawn(
-                "adb",
+                getAdbCommand(),
                 ["-s", device, "shell",
                  "CLASSPATH=" + SCRCPY_SERVER_REMOTE_PATH,
                  "app_process", "/", "com.genymobile.scrcpy.Server",
@@ -422,7 +446,7 @@ window.services = {
                 try { videoSocket?.destroy(); } catch (x) { /* ignore */ }
                 serverProcess.kill();
                 activeProcesses.delete(serverProcess);
-                spawnAsync("adb", ["forward", "--remove", "tcp:" + port], {}, null, null);
+                spawnAsync(getAdbCommand(), ["forward", "--remove", "tcp:" + port], {}, null, null);
                 const detail = serverErr.trim().split("\n").pop();
                 return { code: 1, error: "连接 scrcpy 失败: " + e.message + (detail ? "；" + detail : "") };
             }

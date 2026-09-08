@@ -58,6 +58,57 @@ var require_scrcpyServer = __commonJS({
   }
 });
 
+// src/preload/adbBinary.cjs
+var require_adbBinary = __commonJS({
+  "src/preload/adbBinary.cjs"(exports2, module2) {
+    var fs2 = require("node:fs");
+    var path2 = require("node:path");
+    var ADB_BUNDLE_FILES = ["adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll"];
+    function resolveBundledAdbDir2(preloadDir) {
+      return path2.join(preloadDir, "..", "adb");
+    }
+    function adbSizes(bundledDir) {
+      return ADB_BUNDLE_FILES.map((f) => fs2.statSync(path2.join(bundledDir, f)).size);
+    }
+    function materializeDir(tmpDir, sizes) {
+      return path2.join(tmpDir, "ut-screencast-adb-" + sizes.join("-"));
+    }
+    function materializeAdb2(bundledDir, tmpDir) {
+      const sizes = adbSizes(bundledDir);
+      const dir = materializeDir(tmpDir, sizes);
+      fs2.mkdirSync(dir, { recursive: true });
+      for (let i = 0; i < ADB_BUNDLE_FILES.length; i++) {
+        const dst = path2.join(dir, ADB_BUNDLE_FILES[i]);
+        let ok = false;
+        try {
+          ok = fs2.statSync(dst).size === sizes[i];
+        } catch (e) {
+          ok = false;
+        }
+        if (ok) continue;
+        const tmp = dst + ".tmp";
+        fs2.copyFileSync(path2.join(bundledDir, ADB_BUNDLE_FILES[i]), tmp);
+        try {
+          fs2.renameSync(tmp, dst);
+        } catch (e) {
+          try {
+            fs2.unlinkSync(tmp);
+          } catch (x) {
+          }
+        }
+      }
+      return path2.join(dir, "adb.exe");
+    }
+    module2.exports = {
+      ADB_BUNDLE_FILES,
+      resolveBundledAdbDir: resolveBundledAdbDir2,
+      adbSizes,
+      materializeDir,
+      materializeAdb: materializeAdb2
+    };
+  }
+});
+
 // src/preload/services.js
 var fs = require("node:fs");
 var path = require("node:path");
@@ -76,7 +127,24 @@ var {
   buildSocketName,
   resolveServerPath
 } = require_scrcpyServer();
+var {
+  resolveBundledAdbDir,
+  materializeAdb
+} = require_adbBinary();
 var activeProcesses = /* @__PURE__ */ new Set();
+var adbCommand = null;
+function getAdbCommand() {
+  if (adbCommand) return adbCommand;
+  adbCommand = "adb";
+  try {
+    const bundledDir = resolveBundledAdbDir(__dirname);
+    if (fs.existsSync(path.join(bundledDir, "adb.exe"))) {
+      adbCommand = materializeAdb(bundledDir, os.tmpdir());
+    }
+  } catch (e) {
+  }
+  return adbCommand;
+}
 function throwIfAborted(signal) {
   if (signal && signal.aborted) {
     throw new Error("Aborted");
@@ -118,7 +186,7 @@ function stopMirrorSessionInternal() {
   }
   activeProcesses.delete(session.serverProcess);
   if (session.port) {
-    spawnAsync("adb", ["forward", "--remove", "tcp:" + session.port], {}, null, null);
+    spawnAsync(getAdbCommand(), ["forward", "--remove", "tcp:" + session.port], {}, null, null);
   }
   if (session.recordStream) {
     try {
@@ -217,7 +285,7 @@ function spawnAsync(cmd, args, opts, onLog, signal, stdinInput) {
   });
 }
 async function getAdbDevices(onLog, signal) {
-  const listResult = await spawnAsync("adb", ["devices"], {}, onLog, signal);
+  const listResult = await spawnAsync(getAdbCommand(), ["devices"], {}, onLog, signal);
   if (listResult.code !== 0) {
     throw new Error(listResult.stderr || "adb devices failed");
   }
@@ -240,7 +308,7 @@ async function getDeviceInfo(device, onLog, signal) {
   };
   try {
     const modelResult = await spawnAsync(
-      "adb",
+      getAdbCommand(),
       ["-s", device, "shell", "getprop ro.product.model"],
       {},
       null,
@@ -251,7 +319,7 @@ async function getDeviceInfo(device, onLog, signal) {
   }
   try {
     const nameResult = await spawnAsync(
-      "adb",
+      getAdbCommand(),
       ["-s", device, "shell", "getprop ro.product.device"],
       {},
       null,
@@ -262,7 +330,7 @@ async function getDeviceInfo(device, onLog, signal) {
   }
   try {
     const versionResult = await spawnAsync(
-      "adb",
+      getAdbCommand(),
       ["-s", device, "shell", "getprop ro.build.version.release"],
       {},
       null,
@@ -285,13 +353,15 @@ window.services = {
     ipcRenderer.on("mirror-window-size", listener);
     return () => ipcRenderer.removeListener("mirror-window-size", listener);
   },
-  // 区分「未安装 adb」与「无设备连接」：跑一次 adb version，供 UI 显示安装引导。
+  // 区分「adb 不可用」与「无设备连接」：跑一次 adb version，供 UI 显示引导。
   async checkAdbAvailable() {
-    const result = await spawnAsync("adb", ["version"], {}, null, null);
+    const cmd = getAdbCommand();
+    const result = await spawnAsync(cmd, ["version"], {}, null, null);
     const available = result.code === 0 && /android/i.test(result.stdout);
     return {
       code: 0,
       available,
+      source: cmd === "adb" ? "path" : "bundled",
       detail: available ? result.stdout.split("\n")[0].trim() : (result.stderr || "").trim() || "adb \u4E0D\u53EF\u7528"
     };
   },
@@ -334,7 +404,7 @@ window.services = {
       if (!globalThis.__mirrorPushedKeys.has(pushKey)) {
         log("[mirror] pushing scrcpy-server...\n");
         const pushResult = await spawnAsync(
-          "adb",
+          getAdbCommand(),
           ["-s", device, "push", realServerPath, SCRCPY_SERVER_REMOTE_PATH],
           {},
           log,
@@ -349,7 +419,7 @@ window.services = {
       const socketName = buildSocketName(scid);
       const port = await findFreePort();
       const fwd = await spawnAsync(
-        "adb",
+        getAdbCommand(),
         ["-s", device, "forward", "tcp:" + port, "localabstract:" + socketName],
         {},
         log,
@@ -360,7 +430,7 @@ window.services = {
       }
       const args = buildServerArgs({ ...options || {}, scid });
       const serverProcess = spawn(
-        "adb",
+        getAdbCommand(),
         [
           "-s",
           device,
@@ -483,7 +553,7 @@ window.services = {
         }
         serverProcess.kill();
         activeProcesses.delete(serverProcess);
-        spawnAsync("adb", ["forward", "--remove", "tcp:" + port], {}, null, null);
+        spawnAsync(getAdbCommand(), ["forward", "--remove", "tcp:" + port], {}, null, null);
         const detail = serverErr.trim().split("\n").pop();
         return { code: 1, error: "\u8FDE\u63A5 scrcpy \u5931\u8D25: " + e.message + (detail ? "\uFF1B" + detail : "") };
       }

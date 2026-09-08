@@ -49,6 +49,7 @@ const isSearching = ref(false);
 const searchError = ref("");
 // adb 缺失时显示安装引导卡片（区别于「无设备连接」的普通提示）
 const adbMissing = ref(false);
+const adbDetail = ref("");
 const canvasRef = ref<HTMLCanvasElement | null>(null);
 const sessionMeta = ref<{ width: number; height: number } | null>(null);
 // 当前按下的指针（pointerId → 最近一次设备坐标），会话结束时清空
@@ -264,6 +265,7 @@ const searchDevices = async () => {
         const result = await window.services.getConnectedDevices(() => {});
         if (result.code === 0) {
             adbMissing.value = false;
+            adbDetail.value = "";
             devices.value = result.devices;
             if (!selectedDevice.value && result.devices.length === 1) {
                 selectedDevice.value = result.devices[0].id;
@@ -272,6 +274,7 @@ const searchDevices = async () => {
             searchError.value = result.error || "搜索设备失败";
             const adb = await window.services.checkAdbAvailable();
             adbMissing.value = !adb?.available;
+            adbDetail.value = adb?.detail || "";
         }
     } finally {
         isSearching.value = false;
@@ -532,8 +535,10 @@ onBeforeUnmount(() => {
                         @click="searchDevices">{{ isSearching ? "搜索中..." : "刷新设备" }}</button>
                 </div>
                 <div v-if="adbMissing" class="adb-guide">
-                    <h2>未检测到 adb</h2>
-                    <p>本插件依赖 Android 官方平台工具 adb（免费命令行工具）：</p>
+                    <h2>adb 不可用</h2>
+                    <p>插件已内置 adb，但本次运行失败；系统 PATH 中也未找到可用的 adb。
+                        可手动安装 Android 官方平台工具 adb（免费命令行工具）：</p>
+                    <p v-if="adbDetail" class="error-text">{{ adbDetail }}</p>
                     <ol>
                         <li>下载 Platform Tools：
                             <a href="https://developer.android.com/tools/releases/platform-tools" target="_blank"
