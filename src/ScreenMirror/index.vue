@@ -15,6 +15,7 @@ import {
 } from "../utils/scrcpy/controlMessages.js";
 import { mapKeyboardEvent, mapKeyToShortcut } from "../utils/scrcpy/keycodes.js";
 import { createMp4Recorder } from "../utils/scrcpy/recordingMux.js";
+import { t, localizeError } from "../i18n.js";
 
 const props = withDefaults(defineProps<{ standalone?: boolean; initialDevice?: string }>(), {
     standalone: false,
@@ -34,12 +35,12 @@ const starting = ref(false);
 const lastEndReason = ref("");
 const badgeStatus = computed(() => (mirroring.value ? "running" : status.value));
 // 非投屏态不再留空白徽章：透出 runner 的 未连接/已停止/异常
-const badgeStatusText = computed(() => (mirroring.value ? "投屏中" : statusText.value));
+const badgeStatusText = computed(() => t(mirroring.value ? "投屏中" : statusText.value));
 
 const devices = ref<any[]>([]);
 const selectedDevice = ref(props.initialDevice);
 const deviceOptions = computed(() => [
-    { label: "请选择设备", value: "" },
+    { label: t("请选择设备"), value: "" },
     ...devices.value.map((device) => ({
         label: `${device.displayName}（${device.id}）`,
         value: device.id,
@@ -155,7 +156,7 @@ const openMirrorWindow = () => {
         removeWindowSizeListener = window.services.onMirrorWindowSizeRequest?.(fitMirrorWindowToVideo) || null;
     }
     const viewerWindow = window.utools.createBrowserWindow(url, {
-        title: `安卓投屏 - ${device}`,
+        title: `${t("安卓投屏")} - ${device}`,
         width, height, x, y,
         show: false,
         frame: true,
@@ -238,12 +239,12 @@ const toggleRecording = async () => {
         const mp4 = muxRecorder!.finalize();
         muxRecorder = null; // 立即摘引用：保存对话框期间视频流仍在推进，迟到的 addFrame 会对已 finalize 的 muxer 抛错
         const savePath = await window.utools.showSaveDialog({
-            title: "保存投屏录像",
+            title: t("保存投屏录像"),
             defaultPath: `screen-mirror-${new Date().toISOString().replace(/[:.]/g, "-")}.mp4`,
         });
         if (savePath) {
             await window.services.writeMirrorFile(savePath, mp4);
-            window.utools.showNotification("录像已保存");
+            window.utools.showNotification(t("录像已保存"));
         }
         await window.services.deleteTempFile(recordFilePath);
     } catch (err: any) {
@@ -352,7 +353,7 @@ const stopMirror = async () => {
     if (isRecording.value) await toggleRecording();
     // busy 边缘（封装进行中无法再收流）才回落裸流路径：临时文件保留给用户自行处理
     if (isRecording.value) {
-        window.utools.showNotification(`录制已中断，裸流保留于 ${recordFilePath}（含协议帧头，需工具转换后播放）`);
+        window.utools.showNotification(`${t("录制已中断，裸流保留于")} ${recordFilePath} (${t("含协议帧头，需工具转换后播放")})`);
     }
     mirroring.value = false;
     activePointers.clear();
@@ -522,37 +523,36 @@ onBeforeUnmount(() => {
 
 <template>
     <div class="container" :class="{ 'is-mirroring': mirroring }">
-        <Statusbar v-if="!props.standalone || !mirroring" logo="sublogos/screen-mirror.svg" eyebrow="Android Tools" title="安卓投屏"
-            description="在插件窗口内查看并操控 Android 设备"
+        <Statusbar v-if="!props.standalone || !mirroring" logo="sublogos/screen-mirror.svg" eyebrow="Android Tools" :title="t('安卓投屏')"
+            :description="t('在插件窗口内查看并操控 Android 设备')"
             :status="badgeStatus" :statusText="badgeStatusText" />
         <div class="content">
             <div v-show="!mirroring" class="config-section">
                 <div class="config-row">
-                    <label class="field-label" for="mirror-device">目标设备</label>
+                    <label class="field-label" for="mirror-device">{{ t('目标设备') }}</label>
                     <AppSelect id="mirror-device" v-model="selectedDevice" class="device-select"
                         :options="deviceOptions" :disabled="mirroring || isSearching || !devices.length" />
                     <button class="btn btn-small" type="button" :disabled="isSearching || mirroring"
-                        @click="searchDevices">{{ isSearching ? "搜索中..." : "刷新设备" }}</button>
+                        @click="searchDevices">{{ t(isSearching ? '搜索中...' : '刷新设备') }}</button>
                 </div>
                 <div v-if="adbMissing" class="adb-guide">
-                    <h2>adb 不可用</h2>
-                    <p>插件已内置 adb，但本次运行失败；系统 PATH 中也未找到可用的 adb。
-                        可手动安装 Android 官方平台工具 adb（免费命令行工具）：</p>
-                    <p v-if="adbDetail" class="error-text">{{ adbDetail }}</p>
+                    <h2>{{ t('adb 不可用') }}</h2>
+                    <p>{{ t('插件已内置 adb，但本次运行失败；请查看下方错误详情。如内置文件缺失或无法复制，可手动安装 Android Platform Tools 并将 adb 加入 PATH：') }}</p>
+                    <p v-if="adbDetail" class="error-text">{{ localizeError(adbDetail) }}</p>
                     <ol>
-                        <li>下载 Platform Tools：
+                        <li>{{ t('下载 Platform Tools：') }}
                             <a href="https://developer.android.com/tools/releases/platform-tools" target="_blank"
-                                rel="noopener">官方下载页</a>（国内可搜索「platform-tools 下载」选镜像站）
+                                rel="noopener">{{ t('官方下载页') }}</a>
                         </li>
-                        <li>解压到固定目录（如 <code>D:\platform-tools</code>），将该目录加入系统环境变量 PATH</li>
-                        <li>重启 uTools 以继承新的 PATH，然后点击「重新检测」</li>
+                        <li>{{ t('解压到固定目录（如 D:\\platform-tools），将该目录加入系统环境变量 PATH') }}</li>
+                        <li>{{ t('重启 uTools 以继承新的 PATH，然后点击「重新检测」') }}</li>
                     </ol>
                     <button class="btn btn-small" type="button" :disabled="isSearching" @click="searchDevices">{{
-                        isSearching ? "检测中..." : "重新检测" }}</button>
+                        t(isSearching ? '检测中...' : '重新检测') }}</button>
                 </div>
-                <p v-else-if="searchError" class="error-text">{{ searchError }}</p>
-                <p v-else-if="devices.length === 0" class="hint">未发现设备，请确认 adb 连接后刷新</p>
-                <p v-else-if="!props.standalone" class="hint">每台设备会在独立窗口中投屏；可返回此处选择另一台设备继续打开。</p>
+                <p v-else-if="searchError" class="error-text">{{ localizeError(searchError) }}</p>
+                <p v-else-if="devices.length === 0" class="hint">{{ t('未发现设备，请确认 adb 连接后刷新') }}</p>
+                <p v-else-if="!props.standalone" class="hint">{{ t('每台设备会在独立窗口中投屏；可返回此处选择另一台设备继续打开。') }}</p>
             </div>
             <div v-if="props.standalone || mirroring" class="mirror-workspace"
                 :class="{ 'sidebar-collapsed': sidebarCollapsed }">
@@ -561,35 +561,35 @@ onBeforeUnmount(() => {
                         @pointerdown="onPointerDown" @pointermove="onPointerMove"
                         @pointerup="onPointerUp" @pointercancel="onPointerUp" @wheel="onWheel"
                         @keydown="onKeydown" @keyup="onKeyup"></canvas>
-                    <p v-if="!sessionMeta" class="hint mirror-placeholder">正在连接设备画面…</p>
+                    <p v-if="!sessionMeta" class="hint mirror-placeholder">{{ t('正在连接设备画面…') }}</p>
                 </div>
 
-                <aside v-if="mirroring && !sidebarCollapsed" class="mirror-sidebar" aria-label="投屏控制栏">
+                <aside v-if="mirroring && !sidebarCollapsed" class="mirror-sidebar" :aria-label="t('投屏控制栏')">
                     <div class="mirror-sidebar-head">
                         <div>
-                            <span class="sidebar-eyebrow">投屏中</span>
-                            <strong>投屏控制</strong>
+                            <span class="sidebar-eyebrow">{{ t('投屏中') }}</span>
+                            <strong>{{ t('投屏控制') }}</strong>
                         </div>
-                        <span class="live-dot" title="投屏中"></span>
+                        <span class="live-dot" :title="t('投屏中')"></span>
                     </div>
 
                     <section class="toolbar-group">
-                        <h2>画质</h2>
-                        <label class="sidebar-field"><span>分辨率</span>
+                        <h2>{{ t('画质') }}</h2>
+                        <label class="sidebar-field"><span>{{ t('分辨率') }}</span>
                             <select v-model.number="quality.maxSize" class="text-input" :disabled="isRecording" @change="applyQuality">
-                                <option :value="0">原画</option>
+                                <option :value="0">{{ t('原画') }}</option>
                                 <option :value="720">720p</option>
                                 <option :value="1080">1080p</option>
                             </select>
                         </label>
-                        <label class="sidebar-field"><span>帧率</span>
+                        <label class="sidebar-field"><span>{{ t('帧率') }}</span>
                             <select v-model.number="quality.maxFps" class="text-input" :disabled="isRecording" @change="applyQuality">
-                                <option :value="0">不限</option>
+                                <option :value="0">{{ t('不限') }}</option>
                                 <option :value="30">30 fps</option>
                                 <option :value="60">60 fps</option>
                             </select>
                         </label>
-                        <label class="sidebar-field"><span>码率</span>
+                        <label class="sidebar-field"><span>{{ t('码率') }}</span>
                             <select v-model.number="quality.videoBitRate" class="text-input" :disabled="isRecording" @change="applyQuality">
                                 <option :value="4000000">4 Mbps</option>
                                 <option :value="8000000">8 Mbps</option>
@@ -599,51 +599,51 @@ onBeforeUnmount(() => {
                     </section>
 
                     <section class="toolbar-group">
-                        <h2>导航按键</h2>
+                        <h2>{{ t('导航按键') }}</h2>
                         <div class="shortcut-grid">
                             <button v-for="s in shortcuts" :key="s.name" class="btn btn-small" type="button"
-                                @mousedown.prevent @click="tapShortcut(s.name)">{{ s.label }}</button>
+                                @mousedown.prevent @click="tapShortcut(s.name)">{{ t(s.label) }}</button>
                         </div>
                     </section>
 
                     <section class="toolbar-group">
-                        <h2>设备操作</h2>
+                        <h2>{{ t('设备操作') }}</h2>
                         <div class="sidebar-actions">
                             <button class="btn btn-small" :class="{ 'btn-danger': screenOff }" type="button"
-                                @mousedown.prevent @click="toggleScreenPower">{{ screenOff ? "点亮屏幕" : "关屏投射" }}</button>
+                                @mousedown.prevent @click="toggleScreenPower">{{ t(screenOff ? '点亮屏幕' : '关屏投射') }}</button>
                             <button class="btn btn-small" :class="{ 'btn-danger': isRecording }" type="button"
                                 :disabled="!mirroring || !!recordBusyText || !sessionMeta"
                                 @mousedown.prevent @click="toggleRecording">{{
-                                    recordBusyText || (isRecording ? `● 录制 ${fmtTime(recordSeconds)}` : "开始录制")
+                                    recordBusyText ? t(recordBusyText) : (isRecording ? `● ${t('录制中')} ${fmtTime(recordSeconds)}` : t('开始录制'))
                                 }}</button>
                         </div>
                     </section>
 
                     <section class="toolbar-group text-send-group">
-                        <h2>发送文本</h2>
+                        <h2>{{ t('发送文本') }}</h2>
                         <input v-model="sendTextValue" class="text-input mirror-text-input" type="text"
-                            placeholder="支持中文，Enter 发送" @keyup.enter="sendText" />
+                            :placeholder="t('支持中文，Enter 发送')" @keyup.enter="sendText" />
                         <button class="btn btn-small" type="button" :disabled="!sendTextValue"
-                            @mousedown.prevent @click="sendText">发送到设备</button>
+                            @mousedown.prevent @click="sendText">{{ t('发送到设备') }}</button>
                     </section>
 
-                    <p v-if="searchError" class="error-text sidebar-error">{{ searchError }}</p>
-                    <button class="btn btn-danger stop-mirror-button" type="button" @click="stopMirror">停止投屏</button>
+                    <p v-if="searchError" class="error-text sidebar-error">{{ localizeError(searchError) }}</p>
+                    <button class="btn btn-danger stop-mirror-button" type="button" @click="stopMirror">{{ t('停止投屏') }}</button>
                 </aside>
                 <button v-if="mirroring" class="sidebar-toggle" type="button"
                     :class="{ 'is-collapsed': sidebarCollapsed }"
-                    :title="sidebarCollapsed ? '展开工具栏' : '收起工具栏'"
-                    :aria-label="sidebarCollapsed ? '展开右侧工具栏' : '收起右侧工具栏'"
+                    :title="t(sidebarCollapsed ? '展开工具栏' : '收起工具栏')"
+                    :aria-label="t(sidebarCollapsed ? '展开右侧工具栏' : '收起右侧工具栏')"
                     :aria-expanded="!sidebarCollapsed" @mousedown.prevent
                     @click="sidebarCollapsed = !sidebarCollapsed">
                     <span class="sidebar-toggle-chevron" aria-hidden="true"></span>
                 </button>
             </div>
             <div v-if="!mirroring" class="actions">
-                <span v-if="lastEndReason && !mirroring" class="error-text disconnect-reason">已断开：{{ lastEndReason }}</span>
+                <span v-if="lastEndReason && !mirroring" class="error-text disconnect-reason">{{ t('已断开') }}: {{ localizeError(lastEndReason) }}</span>
                 <button class="btn btn-primary" type="button"
                     :disabled="!selectedDevice || starting || mirroring" @click="startMirror">{{
-                        starting ? "启动中..." : (lastEndReason ? "重新连接" : "开始投屏")
+                        t(starting ? '启动中...' : (lastEndReason ? '重新连接' : '开始投屏'))
                     }}</button>
             </div>
             <LogPanel v-if="!props.standalone || !mirroring" :content="output" :status="badgeStatus" @clear="clearOutput" />

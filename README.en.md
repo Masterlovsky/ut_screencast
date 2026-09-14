@@ -1,0 +1,52 @@
+# Android Screen Mirror (uTools Plugin)
+
+[简体中文](README.md) | English
+
+A [uTools](https://www.u.tools/) plugin for mirroring and controlling Android devices. It bundles the [scrcpy](https://github.com/Genymobile/scrcpy) 4.1 server and implements video decoding and control in the plugin, so a separate desktop scrcpy installation is unnecessary.
+
+The interface supports Simplified Chinese and English. It uses the first preferred language reported by the runtime: Chinese selects Chinese, while other languages use English. Reopen the plugin after changing the system preference; open windows also update when the runtime emits a language change event.
+
+## Features
+
+- Open a resizable, full-screen-capable mirror window for each device, with a collapsible toolbar.
+- Control the device with clicks, drags, scrolling, multi-touch gestures, and keyboard input while the mirror canvas is focused.
+- Use sidebar shortcuts for Back, Home, recent apps, volume, and power; send text, including Chinese, to the device and paste it.
+- Turn off the device display while mirroring and controlling it. Stopping the session attempts to turn the display back on.
+- Record silent MP4 video and choose where to save it when recording stops.
+- Set resolution (original, 720p, 1080p), frame rate (uncapped, 30, 60 fps), and video bitrate (4, 8, 16 Mbps). Changing quality restarts the mirror session and is disabled during recording.
+
+## Requirements
+
+- The current package targets **Windows x64** and includes Windows adb binaries. If bundled adb files are missing or cannot be copied to a temporary directory, the plugin uses `adb` from the system `PATH`. This package does not include macOS or Linux adb binaries, so it should not be assumed to work on those platforms as distributed.
+- uTools with a WebCodecs-capable runtime. Upgrade uTools if the plugin reports that WebCodecs is unavailable.
+- An Android device with **USB debugging** enabled and the computer authorized on the device. An existing wireless adb connection can also be used.
+
+## Usage
+
+1. In uTools, search for `投屏`, `安卓投屏`, `安卓镜像`, `screen mirror`, or `scrcpy`.
+2. Select a device and click **开始投屏** (Start mirroring). The mirror opens in a separate window; return to the plugin window to open another device.
+3. Use the mirror and its sidebar controls. Click **开始录制** (Start recording), then click the recording button again or stop mirroring to open the MP4 save dialog.
+
+## Troubleshooting
+
+- **No device found:** Enable USB debugging, accept the device's authorization prompt, and click **刷新设备** (Refresh devices). Establish the adb connection first for wireless use.
+- **“adb 不可用” (adb unavailable):** The selected adb executable did not run successfully. If bundled files are missing or cannot be copied, install adb from the [official Android Platform Tools download](https://developer.android.com/tools/releases/platform-tools), add it to `PATH`, restart uTools, and click **重新检测** (Check again). If bundled adb is present but fails at runtime, the plugin does not automatically switch to `PATH` adb; inspect the error details shown in the UI.
+- **WebCodecs unsupported:** Upgrade uTools and retry.
+- **Unexpected disconnect:** Check the USB cable or wireless adb connection, then click **重新连接** (Reconnect). If recording was active, the UI shows the retained temporary raw-stream path. That file contains protocol frame headers and is not directly playable as an MP4.
+- **Where is the recording?** Choose a destination when recording stops. Cancelling the save dialog produces no MP4 file. Device audio is not recorded.
+
+## Development
+
+```bash
+npm install
+npm run dev            # Bundle preload and start the Vite development server
+npm run build:preload  # Bundle src/preload/services.js to public/preload/services.js
+npm run build          # Bundle preload and generate dist/
+npm test               # Run Node.js protocol and related regression tests
+```
+
+`npm run dev` starts a development server; device access and separate windows require running the plugin inside uTools. After changing preload source, run `npm run build:preload` to refresh the distributed bundle.
+
+## Third-party components and licenses
+
+The bundled scrcpy 4.1 server is covered by [`public/scrcpy/LICENSE-scrcpy`](public/scrcpy/LICENSE-scrcpy) (Apache License 2.0). Licensing information for the bundled Windows adb binaries is in [`public/adb/LICENSE-adb.txt`](public/adb/LICENSE-adb.txt).

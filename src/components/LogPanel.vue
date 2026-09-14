@@ -1,5 +1,6 @@
 <script lang="ts" setup>
 import { computed, nextTick, ref, watch } from "vue";
+import { t } from "../i18n.js";
 
 const props = withDefaults(
     defineProps<{
@@ -47,7 +48,7 @@ const copyLog = () => {
     if (!props.content) return;
     if (window.utools?.copyText) {
         window.utools.copyText(props.content);
-        window.utools.showNotification?.("日志已复制");
+        window.utools.showNotification?.(t("日志已复制"));
         return;
     }
     navigator.clipboard?.writeText(props.content);
@@ -66,12 +67,12 @@ const copyLog = () => {
                 <span class="chevron" :class="{ expanded }" aria-hidden="true"
                     >›</span
                 >
-                <span>执行日志</span>
-                <span class="log-count">{{ lineCount }} 行</span>
+                <span>{{ t('执行日志') }}</span>
+                <span class="log-count">{{ lineCount }} {{ t('行') }}</span>
             </button>
             <div class="log-actions">
-                <button type="button" @click="copyLog">复制</button>
-                <button type="button" @click="emit('clear')">清空</button>
+                <button type="button" @click="copyLog">{{ t('复制') }}</button>
+                <button type="button" @click="emit('clear')">{{ t('清空') }}</button>
             </div>
         </div>
         <pre
