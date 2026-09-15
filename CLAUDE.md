@@ -78,5 +78,5 @@ Single feature `screenMirror` in `public/plugin.json`; keywords: 投屏 / 安卓
   Refactor with care and keep regression tests green.
 - `deleteTempFile` only removes `%TEMP%\softbus-mirror-*` files — never widen
   this guard.
-- This plugin was extracted from softbus_ut_toolbox; keep an eye on syncing
-  mirror-related fixes between the two repos.
+- This plugin was extracted from an internal toolbox project; keep an eye on
+  syncing mirror-related fixes between the two repos.

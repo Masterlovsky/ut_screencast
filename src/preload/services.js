@@ -1,4 +1,4 @@
-// 安卓投屏插件 preload：自 softbus_ut_toolbox 裁剪迁移（scrcpy v4.1）。
+// 安卓投屏插件 preload（scrcpy v4.1）。
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
