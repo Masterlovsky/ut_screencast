@@ -2,6 +2,7 @@
     "name": "ut-screencast",
     "version": "1.0.0",
     "type": "module",
+    "license": "Apache-2.0",
     "scripts": {
         "dev": "npm run build:preload && vite",
         "build:preload": "esbuild src/preload/services.js --bundle --platform=node --outfile=public/preload/services.js",

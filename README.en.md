@@ -47,6 +47,10 @@ npm test               # Run Node.js protocol and related regression tests
 
 `npm run dev` starts a development server; device access and separate windows require running the plugin inside uTools. After changing preload source, run `npm run build:preload` to refresh the distributed bundle.
 
+## License
+
+This project is open-sourced under the [Apache License 2.0](LICENSE).
+
 ## Third-party components and licenses
 
 The bundled scrcpy 4.1 server is covered by [`public/scrcpy/LICENSE-scrcpy`](public/scrcpy/LICENSE-scrcpy) (Apache License 2.0). Licensing information for the bundled Windows adb binaries is in [`public/adb/LICENSE-adb.txt`](public/adb/LICENSE-adb.txt).

@@ -47,6 +47,10 @@ npm test               # 运行 Node.js 协议与相关回归测试
 
 `npm run dev` 启动的是开发服务器；设备连接和独立窗口等功能需要在 uTools 中运行。修改 preload 源码后，运行 `npm run build:preload` 以更新分发文件。
 
+## 许可
+
+本项目以 [Apache License 2.0](LICENSE) 开源。
+
 ## 第三方组件与许可
 
 插件随附 scrcpy 4.1 服务端，许可见 [`public/scrcpy/LICENSE-scrcpy`](public/scrcpy/LICENSE-scrcpy)（Apache License 2.0）。Windows adb 二进制文件的许可说明见 [`public/adb/LICENSE-adb.txt`](public/adb/LICENSE-adb.txt)。
