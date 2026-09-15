@@ -523,7 +523,7 @@ onBeforeUnmount(() => {
 
 <template>
     <div class="container" :class="{ 'is-mirroring': mirroring }">
-        <Statusbar v-if="!props.standalone || !mirroring" logo="sublogos/screen-mirror.svg" eyebrow="Android Tools" :title="t('安卓投屏')"
+        <Statusbar v-if="!props.standalone || !mirroring" logo="sublogos/screencast-logo-v2.png" eyebrow="Android Tools" :title="t('安卓投屏')"
             :description="t('在插件窗口内查看并操控 Android 设备')"
             :status="badgeStatus" :statusText="badgeStatusText" />
         <div class="content">

@@ -1,14 +1,14 @@
 {
     "main": "index.html",
     "preload": "preload/services.js",
-    "logo": "logo.png",
+    "logo": "screencast-logo-v2-256.png",
     "development": {
         "main": "http://localhost:5173"
     },
     "features": [
         {
             "code": "screenMirror",
-            "icon": "sublogos/screen-mirror.svg",
+            "icon": "sublogos/screencast-logo-v2.png",
             "explain": "投屏并操控安卓设备：独立窗口、鼠标键盘控制、MP4 录屏、关屏投射",
             "cmds": [
                 "投屏",
