@@ -109,6 +109,118 @@ var require_adbBinary = __commonJS({
   }
 });
 
+// src/preload/adbWireless.cjs
+var require_adbWireless = __commonJS({
+  "src/preload/adbWireless.cjs"(exports2, module2) {
+    var net2 = require("node:net");
+    var MDNS_SERVICE_PATTERN = /^([^\s]+)\s+(_adb-tls-(connect|pairing)\._tcp\.?)\s+(.+)$/;
+    function invalidAddress(error) {
+      return { ok: false, error };
+    }
+    function normalizeAdbAddress2(input) {
+      const raw = String(input || "").trim();
+      if (!raw) return invalidAddress("\u8BF7\u8F93\u5165\u8BBE\u5907\u5730\u5740");
+      let host = "";
+      let portText = "";
+      if (raw.startsWith("[")) {
+        const match = raw.match(/^\[([^\]]+)]:(\d+)$/);
+        if (!match) return invalidAddress("IPv6 \u5730\u5740\u683C\u5F0F\u5E94\u4E3A [\u5730\u5740]:\u7AEF\u53E3");
+        host = match[1];
+        portText = match[2];
+        if (net2.isIP(host) !== 6) return invalidAddress("IPv6 \u5730\u5740\u65E0\u6548");
+      } else {
+        const separator = raw.lastIndexOf(":");
+        if (separator <= 0 || raw.indexOf(":") !== separator) {
+          return invalidAddress("\u8BBE\u5907\u5730\u5740\u683C\u5F0F\u5E94\u4E3A IP:\u7AEF\u53E3");
+        }
+        host = raw.slice(0, separator);
+        portText = raw.slice(separator + 1);
+        if (net2.isIP(host) === 6) return invalidAddress("IPv6 \u5730\u5740\u9700\u8981\u4F7F\u7528\u65B9\u62EC\u53F7");
+        if (!net2.isIP(host) && !/^(?=.{1,253}$)[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/i.test(host)) {
+          return invalidAddress("\u4E3B\u673A\u540D\u6216 IP \u5730\u5740\u65E0\u6548");
+        }
+      }
+      if (!/^\d+$/.test(portText)) return invalidAddress("\u7AEF\u53E3\u5FC5\u987B\u662F\u6570\u5B57");
+      const port = Number(portText);
+      if (port < 1 || port > 65535) return invalidAddress("\u7AEF\u53E3\u5FC5\u987B\u5728 1 \u5230 65535 \u4E4B\u95F4");
+      const address = net2.isIP(host) === 6 ? `[${host}]:${port}` : `${host.toLowerCase()}:${port}`;
+      return { ok: true, address, host, port };
+    }
+    function validatePairingCode2(input) {
+      const pairingCode = String(input || "").trim();
+      return /^\d{6}$/.test(pairingCode) ? { ok: true, pairingCode } : { ok: false, error: "\u914D\u5BF9\u7801\u5FC5\u987B\u662F 6 \u4F4D\u6570\u5B57" };
+    }
+    function validateQrPairingCredentials2(serviceNameInput, passwordInput) {
+      const serviceName = String(serviceNameInput || "").trim();
+      const password = String(passwordInput || "");
+      if (!/^studio-[A-Za-z0-9]{10}$/.test(serviceName)) {
+        return { ok: false, error: "\u4E8C\u7EF4\u7801\u914D\u5BF9\u670D\u52A1\u540D\u79F0\u65E0\u6548" };
+      }
+      if (!/^[A-Za-z0-9]{20}$/.test(password)) {
+        return { ok: false, error: "\u4E8C\u7EF4\u7801\u914D\u5BF9\u5BC6\u94A5\u65E0\u6548" };
+      }
+      return { ok: true, serviceName, password };
+    }
+    function parseAdbMdnsServices2(output) {
+      const services = [];
+      const warnings = [];
+      const seen = /* @__PURE__ */ new Set();
+      for (const rawLine of String(output || "").split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || /^List of discovered mdns services$/i.test(line)) continue;
+        const match = line.match(MDNS_SERVICE_PATTERN);
+        if (!match) {
+          warnings.push(line);
+          continue;
+        }
+        const parsedAddress = normalizeAdbAddress2(match[4]);
+        if (!parsedAddress.ok) {
+          warnings.push(line);
+          continue;
+        }
+        const type = match[3] === "connect" ? "connect" : "pairing";
+        const key = `${type}:${parsedAddress.address}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        services.push({
+          name: match[1],
+          type,
+          serviceType: match[2].replace(/\.$/, ""),
+          address: parsedAddress.address,
+          host: parsedAddress.host,
+          port: parsedAddress.port
+        });
+      }
+      return { services, warnings };
+    }
+    function interpretAdbWirelessResult2(action, result) {
+      const stdout = String(result?.stdout || "").trim();
+      const stderr = String(result?.stderr || "").trim();
+      const detail = [stdout, stderr].filter(Boolean).join("\n");
+      if (result?.code !== 0 || /^(?:failed|unable|cannot|error)/im.test(detail)) {
+        return { code: 1, error: detail || `${action} failed` };
+      }
+      if (action === "connect" && !/(?:already )?connected to /i.test(detail)) {
+        return { code: 1, error: detail || "\u8FDE\u63A5\u8BBE\u5907\u5931\u8D25" };
+      }
+      if (action === "pair" && !/successfully paired to /i.test(detail)) {
+        return { code: 1, error: detail || "\u65E0\u7EBF\u914D\u5BF9\u5931\u8D25" };
+      }
+      if (action === "disconnect" && !/disconnected/i.test(detail)) {
+        return { code: 1, error: detail || "\u65AD\u5F00\u65E0\u7EBF\u8BBE\u5907\u5931\u8D25" };
+      }
+      return { code: 0, detail };
+    }
+    module2.exports = {
+      interpretAdbWirelessResult: interpretAdbWirelessResult2,
+      normalizeAdbAddress: normalizeAdbAddress2,
+      parseAdbMdnsServices: parseAdbMdnsServices2,
+      validatePairingCode: validatePairingCode2,
+      validateQrPairingCredentials: validateQrPairingCredentials2
+    };
+  }
+});
+
 // src/preload/services.js
 var fs = require("node:fs");
 var path = require("node:path");
@@ -131,6 +243,13 @@ var {
   resolveBundledAdbDir,
   materializeAdb
 } = require_adbBinary();
+var {
+  interpretAdbWirelessResult,
+  normalizeAdbAddress,
+  parseAdbMdnsServices,
+  validatePairingCode,
+  validateQrPairingCredentials
+} = require_adbWireless();
 var activeProcesses = /* @__PURE__ */ new Set();
 var adbCommand = null;
 function getAdbCommand() {
@@ -342,6 +461,30 @@ async function getDeviceInfo(device, onLog, signal) {
   info.displayName = info.model || info.name || device;
   return info;
 }
+async function runAdbWithTimeout(args, timeoutMs = 1e4) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  try {
+    const result = await spawnAsync(
+      getAdbCommand(),
+      args,
+      { windowsHide: true },
+      null,
+      controller.signal
+    );
+    return timedOut ? { code: -1, stdout: result.stdout, stderr: "\u64CD\u4F5C\u8D85\u65F6\uFF0C\u8BF7\u68C0\u67E5\u8BBE\u5907\u5730\u5740\u548C\u5C40\u57DF\u7F51\u8FDE\u63A5" } : result;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function runWirelessAction(action, args, timeoutMs) {
+  const result = await runAdbWithTimeout(args, timeoutMs);
+  return interpretAdbWirelessResult(action, result);
+}
 window.services = {
   getPreloadPath() {
     return __filename;
@@ -376,6 +519,61 @@ window.services = {
     } catch (e) {
       return { code: 1, devices: [], error: e.message };
     }
+  },
+  async discoverAdbMdnsServices() {
+    const result = await runAdbWithTimeout(["mdns", "services"], 8e3);
+    if (result.code !== 0) {
+      return {
+        code: 1,
+        services: [],
+        warnings: [],
+        error: (result.stderr || result.stdout || "mDNS \u53D1\u73B0\u5931\u8D25").trim()
+      };
+    }
+    const parsed = parseAdbMdnsServices(result.stdout);
+    return { code: 0, ...parsed };
+  },
+  async pairAdbDevice(address, pairingCode) {
+    const parsedAddress = normalizeAdbAddress(address);
+    if (!parsedAddress.ok) return { code: 1, error: parsedAddress.error };
+    const parsedCode = validatePairingCode(pairingCode);
+    if (!parsedCode.ok) return { code: 1, error: parsedCode.error };
+    const result = await runWirelessAction(
+      "pair",
+      ["pair", parsedAddress.address, parsedCode.pairingCode],
+      3e4
+    );
+    return { ...result, address: parsedAddress.address, host: parsedAddress.host };
+  },
+  async pairAdbQrService(serviceName, password) {
+    const credentials = validateQrPairingCredentials(serviceName, password);
+    if (!credentials.ok) return { code: 1, error: credentials.error };
+    const result = await runWirelessAction(
+      "pair",
+      ["pair", credentials.serviceName, credentials.password],
+      3e4
+    );
+    return { ...result, serviceName: credentials.serviceName };
+  },
+  async connectAdbDevice(address) {
+    const parsedAddress = normalizeAdbAddress(address);
+    if (!parsedAddress.ok) return { code: 1, error: parsedAddress.error };
+    const result = await runWirelessAction(
+      "connect",
+      ["connect", parsedAddress.address],
+      1e4
+    );
+    return { ...result, address: parsedAddress.address };
+  },
+  async disconnectAdbDevice(address) {
+    const parsedAddress = normalizeAdbAddress(address);
+    if (!parsedAddress.ok) return { code: 1, error: parsedAddress.error };
+    const result = await runWirelessAction(
+      "disconnect",
+      ["disconnect", parsedAddress.address],
+      1e4
+    );
+    return { ...result, address: parsedAddress.address };
   },
   async startScreenMirror(device, options, onVideoData, onEnded, onLog, signal) {
     const log = typeof onLog === "function" ? onLog : () => {

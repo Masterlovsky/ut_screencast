@@ -14,6 +14,9 @@ test("UI labels and known backend errors follow the selected language", () => {
     assert.equal(t("开始投屏"), "开始投屏");
     language.value = "en";
     assert.equal(t("开始投屏"), "Start mirroring");
+    assert.equal(t("无线连接"), "Wireless connection");
+    assert.equal(t("重新配对"), "Pair again");
     assert.equal(localizeError("连接 scrcpy 失败: timeout"), "Could not connect to scrcpy: timeout");
+    assert.equal(localizeError("配对码必须是 6 位数字"), "The pairing code must contain 6 digits");
     assert.equal(localizeError("已在录制中"), "Already recording");
 });

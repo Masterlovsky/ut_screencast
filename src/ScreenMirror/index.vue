@@ -4,6 +4,7 @@ import { useTaskRunner } from "../composables/useTaskRunner.js";
 import Statusbar from "../components/Statusbar.vue";
 import LogPanel from "../components/LogPanel.vue";
 import AppSelect from "../components/AppSelect.vue";
+import WirelessConnection from "../components/WirelessConnection.vue";
 import "../styles/common.css";
 import { createVideoStreamParser } from "../utils/scrcpy/streamParser.js";
 import { createMirrorDecoder } from "./videoDecoder.js";
@@ -528,6 +529,7 @@ onBeforeUnmount(() => {
             :status="badgeStatus" :statusText="badgeStatusText" />
         <div class="content">
             <div v-show="!mirroring" class="config-section">
+                <WirelessConnection v-if="!props.standalone" @connected="searchDevices" />
                 <div class="config-row">
                     <label class="field-label" for="mirror-device">{{ t('目标设备') }}</label>
                     <AppSelect id="mirror-device" v-model="selectedDevice" class="device-select"

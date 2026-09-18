@@ -21,6 +21,13 @@ const {
     resolveBundledAdbDir,
     materializeAdb,
 } = require("./adbBinary.cjs");
+const {
+    interpretAdbWirelessResult,
+    normalizeAdbAddress,
+    parseAdbMdnsServices,
+    validatePairingCode,
+    validateQrPairingCredentials,
+} = require("./adbWireless.cjs");
 
 const activeProcesses = new Set();
 
@@ -263,6 +270,30 @@ async function getDeviceInfo(device, onLog, signal) {
     return info;
 }
 
+async function runAdbWithTimeout(args, timeoutMs = 10000) {
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+    }, timeoutMs);
+    try {
+        const result = await spawnAsync(
+            getAdbCommand(), args, { windowsHide: true }, null, controller.signal,
+        );
+        return timedOut
+            ? { code: -1, stdout: result.stdout, stderr: "操作超时，请检查设备地址和局域网连接" }
+            : result;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function runWirelessAction(action, args, timeoutMs) {
+    const result = await runAdbWithTimeout(args, timeoutMs);
+    return interpretAdbWirelessResult(action, result);
+}
+
 // Expose Node.js capabilities to the renderer through the window object.
 window.services = {
     getPreloadPath() {
@@ -299,6 +330,53 @@ window.services = {
         } catch (e) {
             return { code: 1, devices: [], error: e.message };
         }
+    },
+    async discoverAdbMdnsServices() {
+        const result = await runAdbWithTimeout(["mdns", "services"], 8000);
+        if (result.code !== 0) {
+            return {
+                code: 1,
+                services: [],
+                warnings: [],
+                error: (result.stderr || result.stdout || "mDNS 发现失败").trim(),
+            };
+        }
+        const parsed = parseAdbMdnsServices(result.stdout);
+        return { code: 0, ...parsed };
+    },
+    async pairAdbDevice(address, pairingCode) {
+        const parsedAddress = normalizeAdbAddress(address);
+        if (!parsedAddress.ok) return { code: 1, error: parsedAddress.error };
+        const parsedCode = validatePairingCode(pairingCode);
+        if (!parsedCode.ok) return { code: 1, error: parsedCode.error };
+        const result = await runWirelessAction(
+            "pair", ["pair", parsedAddress.address, parsedCode.pairingCode], 30000,
+        );
+        return { ...result, address: parsedAddress.address, host: parsedAddress.host };
+    },
+    async pairAdbQrService(serviceName, password) {
+        const credentials = validateQrPairingCredentials(serviceName, password);
+        if (!credentials.ok) return { code: 1, error: credentials.error };
+        const result = await runWirelessAction(
+            "pair", ["pair", credentials.serviceName, credentials.password], 30000,
+        );
+        return { ...result, serviceName: credentials.serviceName };
+    },
+    async connectAdbDevice(address) {
+        const parsedAddress = normalizeAdbAddress(address);
+        if (!parsedAddress.ok) return { code: 1, error: parsedAddress.error };
+        const result = await runWirelessAction(
+            "connect", ["connect", parsedAddress.address], 10000,
+        );
+        return { ...result, address: parsedAddress.address };
+    },
+    async disconnectAdbDevice(address) {
+        const parsedAddress = normalizeAdbAddress(address);
+        if (!parsedAddress.ok) return { code: 1, error: parsedAddress.error };
+        const result = await runWirelessAction(
+            "disconnect", ["disconnect", parsedAddress.address], 10000,
+        );
+        return { ...result, address: parsedAddress.address };
     },
 
     async startScreenMirror(device, options, onVideoData, onEnded, onLog, signal) {

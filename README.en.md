@@ -14,6 +14,7 @@ The interface supports Simplified Chinese and English. It uses the first preferr
 - Turn off the device display while mirroring and controlling it. Stopping the session attempts to turn the display back on.
 - Record silent MP4 video and choose where to save it when recording stops.
 - Set resolution (original, 720p, 1080p), frame rate (uncapped, 30, 60 fps), and video bitrate (4, 8, 16 Mbps). Changing quality restarts the mirror session and is disabled during recording.
+- Discover Android 11+ wireless debugging devices on the same LAN through mDNS, pair with a QR code or six-digit PIN, connect manually with `IP:port`, and automatically reconnect saved devices.
 
 ## Requirements
 
@@ -24,12 +25,14 @@ The interface supports Simplified Chinese and English. It uses the first preferr
 ## Usage
 
 1. In uTools, search for `投屏`, `安卓投屏`, `安卓镜像`, `screen mirror`, or `scrcpy`.
-2. Select a device and click **开始投屏** (Start mirroring). The mirror opens in a separate window; return to the plugin window to open another device.
-3. Use the mirror and its sidebar controls. Click **开始录制** (Start recording), then click the recording button again or stop mirroring to open the MP4 save dialog.
+2. USB devices appear directly in the device list. The first time you use LAN mirroring, scan the displayed QR code from the phone's wireless debugging page. You can also switch to PIN pairing and enter the displayed pairing address and 6-digit code.
+3. After the first successful pairing, **无线连接** (Wireless connection) enables automatic discovery and manual `IP:port` connections. Successful addresses reconnect automatically the next time the plugin opens.
+4. Select a device and click **开始投屏** (Start mirroring). The mirror opens in a separate window; return to the plugin window to open another device.
+5. Use the mirror and its sidebar controls. Click **开始录制** (Start recording), then click the recording button again or stop mirroring to open the MP4 save dialog.
 
 ## Troubleshooting
 
-- **No device found:** Enable USB debugging, accept the device's authorization prompt, and click **刷新设备** (Refresh devices). Establish the adb connection first for wireless use.
+- **No device found:** Enable USB debugging, accept the device's authorization prompt, and click **刷新设备** (Refresh devices). For Android 11+ wireless debugging, keep the computer and phone on the same LAN. If a firewall or network configuration blocks mDNS, enter the pairing and connection addresses from the wireless debugging screen manually.
 - **“adb 不可用” (adb unavailable):** The selected adb executable did not run successfully. If bundled files are missing or cannot be copied, install adb from the [official Android Platform Tools download](https://developer.android.com/tools/releases/platform-tools), add it to `PATH`, restart uTools, and click **重新检测** (Check again). If bundled adb is present but fails at runtime, the plugin does not automatically switch to `PATH` adb; inspect the error details shown in the UI.
 - **WebCodecs unsupported:** Upgrade uTools and retry.
 - **Unexpected disconnect:** Check the USB cable or wireless adb connection, then click **重新连接** (Reconnect). If recording was active, the UI shows the retained temporary raw-stream path. That file contains protocol frame headers and is not directly playable as an MP4.
