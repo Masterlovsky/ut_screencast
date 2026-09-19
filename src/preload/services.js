@@ -21,6 +21,7 @@ const {
     resolveBundledAdbDir,
     materializeAdb,
 } = require("./adbBinary.cjs");
+const { createAdbServerGate } = require("./adbServer.cjs");
 const {
     interpretAdbWirelessResult,
     normalizeAdbAddress,
@@ -196,9 +197,20 @@ function spawnAsync(cmd, args, opts, onLog, signal, stdinInput) {
     });
 }
 
+// Prevent concurrent first-use commands from racing to launch the ADB daemon.
+const ensureAdbServerReady = createAdbServerGate(() =>
+    spawnAsync(getAdbCommand(), ["start-server"], { windowsHide: true }, null, null),
+);
+
+async function spawnAdbAsync(args, opts, onLog, signal, stdinInput) {
+    const startup = await ensureAdbServerReady();
+    if (startup.code !== 0) return startup;
+    return spawnAsync(getAdbCommand(), args, opts, onLog, signal, stdinInput);
+}
+
 // Get the list of connected adb devices.
 async function getAdbDevices(onLog, signal) {
-    const listResult = await spawnAsync(getAdbCommand(), ["devices"], {}, onLog, signal);
+    const listResult = await spawnAdbAsync(["devices"], {}, onLog, signal);
     if (listResult.code !== 0) {
         throw new Error(listResult.stderr || "adb devices failed");
     }
@@ -224,8 +236,7 @@ async function getDeviceInfo(device, onLog, signal) {
 
     try {
         // Get the device model.
-        const modelResult = await spawnAsync(
-            getAdbCommand(),
+        const modelResult = await spawnAdbAsync(
             ["-s", device, "shell", "getprop ro.product.model"],
             {},
             null,
@@ -238,8 +249,7 @@ async function getDeviceInfo(device, onLog, signal) {
 
     try {
         // Get the device name.
-        const nameResult = await spawnAsync(
-            getAdbCommand(),
+        const nameResult = await spawnAdbAsync(
             ["-s", device, "shell", "getprop ro.product.device"],
             {},
             null,
@@ -252,8 +262,7 @@ async function getDeviceInfo(device, onLog, signal) {
 
     try {
         // Get the Android version.
-        const versionResult = await spawnAsync(
-            getAdbCommand(),
+        const versionResult = await spawnAdbAsync(
             ["-s", device, "shell", "getprop ro.build.version.release"],
             {},
             null,
@@ -278,8 +287,8 @@ async function runAdbWithTimeout(args, timeoutMs = 10000) {
         controller.abort();
     }, timeoutMs);
     try {
-        const result = await spawnAsync(
-            getAdbCommand(), args, { windowsHide: true }, null, controller.signal,
+        const result = await spawnAdbAsync(
+            args, { windowsHide: true }, null, controller.signal,
         );
         return timedOut
             ? { code: -1, stdout: result.stdout, stderr: "操作超时，请检查设备地址和局域网连接" }
@@ -408,8 +417,8 @@ window.services = {
             const pushKey = device + ":" + jarSize;
             if (!globalThis.__mirrorPushedKeys.has(pushKey)) {
                 log("[mirror] pushing scrcpy-server...\n");
-                const pushResult = await spawnAsync(
-                    getAdbCommand(), ["-s", device, "push", realServerPath, SCRCPY_SERVER_REMOTE_PATH],
+                const pushResult = await spawnAdbAsync(
+                    ["-s", device, "push", realServerPath, SCRCPY_SERVER_REMOTE_PATH],
                     {}, log, signal);
                 if (pushResult.code !== 0) {
                     return { code: 1, error: "push scrcpy-server 失败: " + (pushResult.stderr || "").trim() };
@@ -422,8 +431,8 @@ window.services = {
             const scid = Math.floor(Math.random() * 0x80000000);
             const socketName = buildSocketName(scid);
             const port = await findFreePort();
-            const fwd = await spawnAsync(
-                getAdbCommand(), ["-s", device, "forward", "tcp:" + port, "localabstract:" + socketName],
+            const fwd = await spawnAdbAsync(
+                ["-s", device, "forward", "tcp:" + port, "localabstract:" + socketName],
                 {}, log, signal);
             if (fwd.code !== 0) {
                 return { code: 1, error: "adb forward 失败: " + (fwd.stderr || "").trim() };

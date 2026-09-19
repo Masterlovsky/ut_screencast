@@ -109,6 +109,29 @@ var require_adbBinary = __commonJS({
   }
 });
 
+// src/preload/adbServer.cjs
+var require_adbServer = __commonJS({
+  "src/preload/adbServer.cjs"(exports2, module2) {
+    function createAdbServerGate2(startServer) {
+      let ready = false;
+      let pending = null;
+      return async function ensureAdbServerReady2() {
+        if (ready) return { code: 0, stdout: "", stderr: "" };
+        if (!pending) {
+          pending = Promise.resolve().then(startServer).then((result) => {
+            if (result.code === 0) ready = true;
+            return result;
+          }).finally(() => {
+            pending = null;
+          });
+        }
+        return pending;
+      };
+    }
+    module2.exports = { createAdbServerGate: createAdbServerGate2 };
+  }
+});
+
 // src/preload/adbWireless.cjs
 var require_adbWireless = __commonJS({
   "src/preload/adbWireless.cjs"(exports2, module2) {
@@ -243,6 +266,7 @@ var {
   resolveBundledAdbDir,
   materializeAdb
 } = require_adbBinary();
+var { createAdbServerGate } = require_adbServer();
 var {
   interpretAdbWirelessResult,
   normalizeAdbAddress,
@@ -403,8 +427,16 @@ function spawnAsync(cmd, args, opts, onLog, signal, stdinInput) {
     }
   });
 }
+var ensureAdbServerReady = createAdbServerGate(
+  () => spawnAsync(getAdbCommand(), ["start-server"], { windowsHide: true }, null, null)
+);
+async function spawnAdbAsync(args, opts, onLog, signal, stdinInput) {
+  const startup = await ensureAdbServerReady();
+  if (startup.code !== 0) return startup;
+  return spawnAsync(getAdbCommand(), args, opts, onLog, signal, stdinInput);
+}
 async function getAdbDevices(onLog, signal) {
-  const listResult = await spawnAsync(getAdbCommand(), ["devices"], {}, onLog, signal);
+  const listResult = await spawnAdbAsync(["devices"], {}, onLog, signal);
   if (listResult.code !== 0) {
     throw new Error(listResult.stderr || "adb devices failed");
   }
@@ -426,8 +458,7 @@ async function getDeviceInfo(device, onLog, signal) {
     androidVersion: ""
   };
   try {
-    const modelResult = await spawnAsync(
-      getAdbCommand(),
+    const modelResult = await spawnAdbAsync(
       ["-s", device, "shell", "getprop ro.product.model"],
       {},
       null,
@@ -437,8 +468,7 @@ async function getDeviceInfo(device, onLog, signal) {
   } catch (e) {
   }
   try {
-    const nameResult = await spawnAsync(
-      getAdbCommand(),
+    const nameResult = await spawnAdbAsync(
       ["-s", device, "shell", "getprop ro.product.device"],
       {},
       null,
@@ -448,8 +478,7 @@ async function getDeviceInfo(device, onLog, signal) {
   } catch (e) {
   }
   try {
-    const versionResult = await spawnAsync(
-      getAdbCommand(),
+    const versionResult = await spawnAdbAsync(
       ["-s", device, "shell", "getprop ro.build.version.release"],
       {},
       null,
@@ -469,8 +498,7 @@ async function runAdbWithTimeout(args, timeoutMs = 1e4) {
     controller.abort();
   }, timeoutMs);
   try {
-    const result = await spawnAsync(
-      getAdbCommand(),
+    const result = await spawnAdbAsync(
       args,
       { windowsHide: true },
       null,
@@ -601,8 +629,7 @@ window.services = {
       const pushKey = device + ":" + jarSize;
       if (!globalThis.__mirrorPushedKeys.has(pushKey)) {
         log("[mirror] pushing scrcpy-server...\n");
-        const pushResult = await spawnAsync(
-          getAdbCommand(),
+        const pushResult = await spawnAdbAsync(
           ["-s", device, "push", realServerPath, SCRCPY_SERVER_REMOTE_PATH],
           {},
           log,
@@ -616,8 +643,7 @@ window.services = {
       const scid = Math.floor(Math.random() * 2147483648);
       const socketName = buildSocketName(scid);
       const port = await findFreePort();
-      const fwd = await spawnAsync(
-        getAdbCommand(),
+      const fwd = await spawnAdbAsync(
         ["-s", device, "forward", "tcp:" + port, "localabstract:" + socketName],
         {},
         log,
