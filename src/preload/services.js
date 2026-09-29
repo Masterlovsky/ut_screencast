@@ -1,5 +1,6 @@
 // 安卓投屏插件 preload（scrcpy v4.1）。
 const fs = require("node:fs");
+const { createAndroidFileServices } = require("./androidFiles.cjs");
 const path = require("node:path");
 const os = require("node:os");
 const net = require("node:net");
@@ -137,6 +138,7 @@ function killAllProcesses() {
 }
 
 function spawnAsync(cmd, args, opts, onLog, signal, stdinInput) {
+    const { waitForCloseOnAbort = false, ...spawnOptions } = opts || {};
     return new Promise((resolve) => {
         // Return immediately if the task has already been cancelled.
         if (signal && signal.aborted) {
@@ -146,7 +148,7 @@ function spawnAsync(cmd, args, opts, onLog, signal, stdinInput) {
         const hasStdinInput = typeof stdinInput === "string";
         const proc = spawn(cmd, args, {
             stdio: [hasStdinInput ? "pipe" : "ignore", "pipe", "pipe"],
-            ...opts,
+            ...spawnOptions,
         });
         let stdout = "";
         let stderr = "";
@@ -183,7 +185,8 @@ function spawnAsync(cmd, args, opts, onLog, signal, stdinInput) {
             const onAbort = () => {
                 proc.kill();
                 activeProcesses.delete(proc);
-                resolve({ code: -1, stdout, stderr: "Aborted" });
+                if (!waitForCloseOnAbort)
+                    resolve({ code: -1, stdout, stderr: "Aborted" });
             };
             if (signal.aborted) {
                 onAbort();
@@ -305,6 +308,9 @@ async function runWirelessAction(action, args, timeoutMs) {
 
 // Expose Node.js capabilities to the renderer through the window object.
 window.services = {
+    ...createAndroidFileServices((args, signal) => spawnAdbAsync(
+        args, { windowsHide: true, waitForCloseOnAbort: true }, null, signal,
+    )),
     getPreloadPath() {
         return __filename;
     },

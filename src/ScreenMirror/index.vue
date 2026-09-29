@@ -5,6 +5,7 @@ import Statusbar from "../components/Statusbar.vue";
 import LogPanel from "../components/LogPanel.vue";
 import AppSelect from "../components/AppSelect.vue";
 import WirelessConnection from "../components/WirelessConnection.vue";
+import AndroidFileBrowser from "../components/AndroidFileBrowser.vue";
 import "../styles/common.css";
 import { createVideoStreamParser } from "../utils/scrcpy/streamParser.js";
 import { createMirrorDecoder } from "./videoDecoder.js";
@@ -30,6 +31,7 @@ const { status, statusText, output, onLog, reset, clearOutput } = useTaskRunner(
 });
 const mirroring = ref(false);
 const sidebarCollapsed = ref(false);
+const sidebarTab = ref("controls");
 // 首次启动需推送 scrcpy-server（数秒窗口），期间禁止重复点击开始
 const starting = ref(false);
 // 最近一次意外断开的原因（onEnded 写入，重连成功后清空）；空串 = 无断开
@@ -61,7 +63,7 @@ let parser: { push: (b: Uint8Array) => void } | null = null;
 let decoder: ReturnType<typeof createMirrorDecoder> | null = null;
 // 一个入口页可以同时创建多个投屏窗口；每台设备只保留一个窗口实例。
 const viewerWindows = new Map<string, any>();
-const viewerSidebarStates = new Map<string, boolean>();
+const viewerSidebarStates = new Map<string, string>();
 let removeWindowSizeListener: null | (() => void) = null;
 let lastReportedVideoSize = "";
 
@@ -70,17 +72,16 @@ const fitMirrorWindowToVideo = (size: {
     width?: number;
     height?: number;
     sidebarCollapsed?: boolean;
+    sidebarTab?: string;
 }) => {
     const device = String(size?.device || "");
     const viewerWindow = device
         ? viewerWindows.get(device)
         : viewerWindows.size === 1 ? viewerWindows.values().next().value : null;
     if (!viewerWindow || viewerWindow.isDestroyed?.()) return;
-    const sidebarStateChanged = typeof size?.sidebarCollapsed === "boolean"
-        && viewerSidebarStates.get(device) !== size.sidebarCollapsed;
-    if (typeof size?.sidebarCollapsed === "boolean") {
-        viewerSidebarStates.set(device, size.sidebarCollapsed);
-    }
+    const sidebarState = size.sidebarCollapsed ? "collapsed" : size.sidebarTab === "files" ? "files" : "controls";
+    const sidebarStateChanged = viewerSidebarStates.has(device) && viewerSidebarStates.get(device) !== sidebarState;
+    viewerSidebarStates.set(device, sidebarState);
     const videoWidth = Number(size?.width);
     const videoHeight = Number(size?.height);
     if (!(videoWidth > 0 && videoHeight > 0)) return;
@@ -93,8 +94,8 @@ const fitMirrorWindowToVideo = (size: {
     const [contentWidth, contentHeight] = viewerWindow.getContentSize();
     const frameWidth = Math.max(0, outerWidth - contentWidth);
 
-    // 收起时只保留内容边距，展开时将 218px 工具栏追加到画面区域右侧。
-    const layoutWidth = size.sidebarCollapsed ? 20 : 248;
+    // 根据控制栏或文件栏宽度，为画面追加侧栏和内容边距。
+    const layoutWidth = size.sidebarCollapsed ? 20 : size.sidebarTab === "files" ? 450 : 248;
     const stageHeight = Math.max(320, contentHeight - 20);
     const idealContentWidth = Math.round(stageHeight * videoWidth / videoHeight + layoutWidth);
     const minWidth = Math.min(area.width, 568);
@@ -106,7 +107,9 @@ const fitMirrorWindowToVideo = (size: {
     const x = sidebarStateChanged
         ? Math.max(area.x, Math.min(bounds.x, area.x + area.width - targetWidth))
         : centeredX;
-    const y = Math.round(area.y + (area.height - targetHeight) / 2);
+    const y = sidebarStateChanged
+        ? Math.max(area.y, Math.min(bounds.y, area.y + area.height - targetHeight))
+        : Math.round(area.y + (area.height - targetHeight) / 2);
 
     viewerWindow.setSize(targetWidth, targetHeight);
     viewerWindow.setPosition(x, y);
@@ -115,17 +118,18 @@ const fitMirrorWindowToVideo = (size: {
 const reportVideoSize = (size: { width: number; height: number }) => {
     sessionMeta.value = size;
     if (!props.standalone || !window.utools?.sendToParent) return;
-    const sizeKey = `${size.width}x${size.height}:${sidebarCollapsed.value ? "collapsed" : "expanded"}`;
+    const sizeKey = `${size.width}x${size.height}:${sidebarCollapsed.value ? "collapsed" : sidebarTab.value}`;
     if (sizeKey === lastReportedVideoSize) return;
     lastReportedVideoSize = sizeKey;
     window.utools.sendToParent("mirror-window-size", {
         device: selectedDevice.value,
         sidebarCollapsed: sidebarCollapsed.value,
+        sidebarTab: sidebarTab.value,
         ...size,
     });
 };
 
-watch(sidebarCollapsed, () => {
+watch([sidebarCollapsed, sidebarTab], () => {
     if (!props.standalone || !sessionMeta.value) return;
     reportVideoSize(sessionMeta.value);
 });
@@ -174,7 +178,7 @@ const openMirrorWindow = () => {
         currentWindow?.moveTop?.();
     });
     viewerWindows.set(device, viewerWindow);
-    viewerSidebarStates.set(device, false);
+    viewerSidebarStates.set(device, "controls");
     viewerWindow.on?.("closed", () => {
         if (viewerWindows.get(device) === viewerWindow) viewerWindows.delete(device);
         viewerSidebarStates.delete(device);
@@ -566,15 +570,23 @@ onBeforeUnmount(() => {
                     <p v-if="!sessionMeta" class="hint mirror-placeholder">{{ t('正在连接设备画面…') }}</p>
                 </div>
 
-                <aside v-if="mirroring && !sidebarCollapsed" class="mirror-sidebar" :aria-label="t('投屏控制栏')">
+                <aside v-if="mirroring" v-show="!sidebarCollapsed" class="mirror-sidebar"
+                    :class="{ 'files-sidebar': sidebarTab === 'files' }" :aria-label="t('投屏控制栏')">
                     <div class="mirror-sidebar-head">
                         <div>
                             <span class="sidebar-eyebrow">{{ t('投屏中') }}</span>
-                            <strong>{{ t('投屏控制') }}</strong>
+                            <strong>{{ t(sidebarTab === 'files' ? '手机文件' : '投屏控制') }}</strong>
                         </div>
                         <span class="live-dot" :title="t('投屏中')"></span>
                     </div>
 
+                    <div class="sidebar-tabs" :aria-label="t('侧栏功能')">
+                        <button class="btn btn-small" :class="{ 'tab-active': sidebarTab === 'controls' }" :aria-pressed="sidebarTab === 'controls'" @click="sidebarTab = 'controls'">{{ t('控制') }}</button>
+                        <button class="btn btn-small" :class="{ 'tab-active': sidebarTab === 'files' }" :aria-pressed="sidebarTab === 'files'" @click="sidebarTab = 'files'">{{ t('文件') }}</button>
+                    </div>
+                    <AndroidFileBrowser v-show="sidebarTab === 'files'" :device="selectedDevice" />
+
+                    <template v-if="sidebarTab === 'controls'">
                     <section class="toolbar-group">
                         <h2>{{ t('画质') }}</h2>
                         <label class="sidebar-field"><span>{{ t('分辨率') }}</span>
@@ -629,6 +641,7 @@ onBeforeUnmount(() => {
                             @mousedown.prevent @click="sendText">{{ t('发送到设备') }}</button>
                     </section>
 
+                    </template>
                     <p v-if="searchError" class="error-text sidebar-error">{{ localizeError(searchError) }}</p>
                     <button class="btn btn-danger stop-mirror-button" type="button" @click="stopMirror">{{ t('停止投屏') }}</button>
                 </aside>
@@ -802,6 +815,9 @@ onBeforeUnmount(() => {
     overflow-y: auto;
 }
 
+.sidebar-tabs { display: flex; gap: 4px; padding: 3px; border: 1px solid #283340; border-radius: 8px; background: #10171f; }
+.sidebar-tabs .btn { flex: 1; }
+
 .mirror-sidebar-head {
     display: flex;
     align-items: center;
@@ -886,6 +902,60 @@ onBeforeUnmount(() => {
     border-color: #50647a;
     background: #293746;
     color: #fff;
+}
+
+/* Keep selected tabs distinct from the generic sidebar button and hover styles. */
+.mirror-sidebar .sidebar-tabs .btn:not(.btn-danger) {
+    border-color: transparent;
+    border-radius: 5px;
+    background: transparent;
+    color: #8999a9;
+    box-shadow: none;
+}
+
+.mirror-sidebar .sidebar-tabs .btn:hover:not(:disabled):not(.btn-danger) {
+    border-color: transparent;
+    background: #1b2530;
+    color: #c6d1db;
+}
+
+.mirror-sidebar .sidebar-tabs .btn.tab-active:not(.btn-danger),
+.mirror-sidebar .sidebar-tabs .btn.tab-active:hover:not(:disabled):not(.btn-danger) {
+    border-color: #3a4755;
+    background: #293440;
+    color: #edf2f7;
+    font-weight: 600;
+    box-shadow: none;
+}
+
+.sidebar-tabs .btn:focus-visible {
+    outline: 2px solid #829ab0;
+    outline-offset: 2px;
+}
+
+.mirror-sidebar.files-sidebar {
+    flex-basis: min(420px, 55%);
+    min-width: 0;
+}
+
+.files-sidebar > .mirror-sidebar-head,
+.files-sidebar > .sidebar-tabs {
+    flex-shrink: 0;
+}
+
+.files-sidebar :deep(.phone-files) {
+    flex: 1 1 auto;
+    min-height: 0;
+}
+
+.files-sidebar :deep(.phone-files > :not(.file-list)) {
+    flex-shrink: 0;
+}
+
+.files-sidebar :deep(.file-list) {
+    flex: 1 1 auto;
+    min-height: 120px;
+    max-height: none;
 }
 
 .mirror-text-input {

@@ -7,6 +7,172 @@ var __commonJS = (cb, mod) => function __require() {
   }
 };
 
+// src/preload/androidFiles.cjs
+var require_androidFiles = __commonJS({
+  "src/preload/androidFiles.cjs"(exports2, module2) {
+    var fs2 = require("node:fs/promises");
+    var path2 = require("node:path");
+    var { constants } = require("node:fs");
+    function localFilename(remotePath) {
+      let name = path2.posix.basename(remotePath).replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/[. ]+$/, "") || "download";
+      if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)) name = "_" + name;
+      const extension = path2.extname(name).slice(0, 20);
+      return path2.basename(name, path2.extname(name)).slice(0, 160) + extension;
+    }
+    async function copyWithUniqueName(source, destination) {
+      const extension = path2.extname(destination);
+      const base = destination.slice(0, destination.length - extension.length);
+      for (let index = 0; ; index++) {
+        const candidate = index ? `${base} (${index})${extension}` : destination;
+        try {
+          await fs2.copyFile(source, candidate, constants.COPYFILE_EXCL);
+          return candidate;
+        } catch (err) {
+          if (err.code !== "EEXIST") throw err;
+        }
+      }
+    }
+    function normalizeRemotePath(value) {
+      const input = String(value || "/sdcard");
+      if (input.includes("\0") || !input.startsWith("/"))
+        throw new Error("\u624B\u673A\u6587\u4EF6\u8DEF\u5F84\u65E0\u6548");
+      const normalized = path2.posix.normalize(input).replace(/\/$/, "");
+      if (normalized !== "/sdcard" && !normalized.startsWith("/sdcard/"))
+        throw new Error("\u4EC5\u652F\u6301\u6D4F\u89C8\u624B\u673A\u5185\u90E8\u5171\u4EAB\u5B58\u50A8");
+      return normalized;
+    }
+    var quote = (value) => "'" + value.replace(/'/g, "'\\''") + "'";
+    var IMAGE_TYPES = { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif", webp: "image/webp", bmp: "image/bmp", avif: "image/avif", ico: "image/x-icon" };
+    var TEXT_TYPES = /* @__PURE__ */ new Set(["txt", "log", "json", "xml", "csv", "tsv", "md", "yaml", "yml", "ini", "conf", "cfg", "properties"]);
+    function previewType(filename) {
+      const extension = path2.posix.extname(filename).slice(1).toLowerCase();
+      return IMAGE_TYPES[extension] ? "image" : TEXT_TYPES.has(extension) ? "text" : "";
+    }
+    function buildListCommand(remotePath) {
+      const directory = normalizeRemotePath(remotePath);
+      return `cd ${quote(directory)} && test -r . && test -x . || exit 1; for f in ./* ./.[!.]* ./..?*; do if [ -L "$f" ]; then continue; elif [ -d "$f" ]; then printf 'd\\000%s\\000' "\${f#./}"; elif [ -f "$f" ]; then printf 'f\\000%s\\000' "\${f#./}"; fi; done`;
+    }
+    function parseFileList(output, directory) {
+      const root = normalizeRemotePath(directory);
+      const fields = output.split("\0");
+      const entries = [];
+      for (let i = 0; i + 1 < fields.length; i += 2) {
+        const [type, name] = fields.slice(i, i + 2);
+        if (!["d", "f"].includes(type) || !name || name.includes("/") || name === "." || name === "..")
+          throw new Error("\u65E0\u6CD5\u8BC6\u522B\u624B\u673A\u6587\u4EF6\u5217\u8868");
+        entries.push({ name, path: root + "/" + name, isDirectory: type === "d", previewKind: type === "f" ? previewType(name) : "" });
+      }
+      return entries.sort((a, b) => Number(b.isDirectory) - Number(a.isDirectory) || a.name.localeCompare(b.name, "zh-CN"));
+    }
+    function createAndroidFileServices2(runAdb) {
+      const checkDevice = (deviceId) => {
+        if (typeof deviceId !== "string" || !deviceId.trim() || deviceId.includes("\0"))
+          throw new Error("\u8BF7\u5148\u8FDE\u63A5\u624B\u673A");
+        return deviceId;
+      };
+      const services = {
+        async downloadAndroidFiles(deviceId, remotePaths, outputDir, onProgress, signal) {
+          const device = checkDevice(deviceId);
+          if (!Array.isArray(remotePaths) || !remotePaths.length) throw new Error("\u8BF7\u5148\u52FE\u9009\u6587\u4EF6");
+          const sources = [...new Set(remotePaths.map(normalizeRemotePath))];
+          if (!outputDir || !path2.isAbsolute(outputDir) || !(await fs2.stat(outputDir)).isDirectory())
+            throw new Error("\u8BF7\u9009\u62E9\u672C\u5730\u4FDD\u5B58\u76EE\u5F55");
+          const result = { total: sources.length, successes: [], failures: [], cancelled: false };
+          for (const source of sources) {
+            if (signal?.aborted) break;
+            const completed = result.successes.length + result.failures.length;
+            onProgress?.({ completed, total: sources.length, name: path2.posix.basename(source) });
+            try {
+              const downloaded = await services.downloadAndroidFile(device, source, path2.join(outputDir, localFilename(source)), signal, true);
+              result.successes.push({ source, path: downloaded.path });
+            } catch (err) {
+              if (signal?.aborted) break;
+              result.failures.push({ source, error: err.message || String(err) });
+            }
+            onProgress?.({ completed: result.successes.length + result.failures.length, total: sources.length, name: "" });
+          }
+          result.cancelled = Boolean(signal?.aborted);
+          return result;
+        },
+        async previewAndroidFile(deviceId, remotePath, signal) {
+          const device = checkDevice(deviceId);
+          const source = normalizeRemotePath(remotePath);
+          const kind = previewType(source);
+          if (!kind) throw new Error("\u6B64\u683C\u5F0F\u6682\u4E0D\u652F\u6301\u9884\u89C8\uFF0C\u8BF7\u4E0B\u8F7D\u540E\u6253\u5F00");
+          const limit = kind === "image" ? 20 * 1024 * 1024 : 256 * 1024;
+          const controller = new AbortController();
+          const abort = () => controller.abort();
+          signal?.addEventListener("abort", abort, { once: true });
+          if (signal?.aborted) abort();
+          const timer = setTimeout(abort, 3e4);
+          try {
+            const command = `test -f ${quote(source)} && test -r ${quote(source)} || exit 1; head -c ${limit + 1} ${quote(source)} | base64`;
+            const result = await runAdb(["-s", device, "shell", command], controller.signal);
+            if (controller.signal.aborted) throw new Error("\u9884\u89C8\u5DF2\u53D6\u6D88\u6216\u8D85\u65F6\uFF0C\u8BF7\u68C0\u67E5\u8BBE\u5907\u8FDE\u63A5");
+            if (result.code !== 0 || result.stderr.trim()) throw new Error(result.stderr.trim() || "\u6587\u4EF6\u4E0D\u5B58\u5728\u6216\u65E0\u6743\u8BFB\u53D6");
+            const encoded = result.stdout.replace(/\s/g, "");
+            if (encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded))
+              throw new Error("\u6587\u4EF6\u9884\u89C8\u4F20\u8F93\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5");
+            const buffer = Buffer.from(encoded, "base64");
+            const truncated = buffer.length > limit;
+            if (kind === "image") {
+              if (truncated) throw new Error("\u56FE\u7247\u8D85\u8FC7 20 MB\uFF0C\u8BF7\u4E0B\u8F7D\u540E\u67E5\u770B");
+              const mime = IMAGE_TYPES[path2.posix.extname(source).slice(1).toLowerCase()];
+              return { kind, dataUrl: `data:${mime};base64,${encoded}`, size: buffer.length };
+            }
+            const text = new TextDecoder("utf-8").decode(buffer.subarray(0, limit), { stream: truncated });
+            return { kind, text, truncated, size: Math.min(buffer.length, limit) };
+          } finally {
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", abort);
+          }
+        },
+        async listAndroidFiles(deviceId, remotePath, signal) {
+          const device = checkDevice(deviceId);
+          const directory = normalizeRemotePath(remotePath);
+          const controller = new AbortController();
+          const abort = () => controller.abort();
+          signal?.addEventListener("abort", abort, { once: true });
+          if (signal?.aborted) abort();
+          const timer = setTimeout(abort, 15e3);
+          try {
+            const result = await runAdb(["-s", device, "shell", buildListCommand(directory)], controller.signal);
+            if (controller.signal.aborted) throw new Error("\u8BFB\u53D6\u5DF2\u53D6\u6D88\u6216\u8D85\u65F6\uFF0C\u8BF7\u68C0\u67E5\u8BBE\u5907\u8FDE\u63A5");
+            if (result.code !== 0) throw new Error(result.stderr.trim() || "\u76EE\u5F55\u4E0D\u5B58\u5728\u6216\u65E0\u6743\u8BBF\u95EE");
+            return { path: directory, entries: parseFileList(result.stdout, directory) };
+          } finally {
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", abort);
+          }
+        },
+        async downloadAndroidFile(deviceId, remotePath, destination, signal, keepBoth = false) {
+          const device = checkDevice(deviceId);
+          const source = normalizeRemotePath(remotePath);
+          if (!destination || !path2.isAbsolute(destination)) throw new Error("\u8BF7\u9009\u62E9\u672C\u5730\u4FDD\u5B58\u4F4D\u7F6E");
+          if (signal?.aborted) throw new Error("\u4E0B\u8F7D\u5DF2\u53D6\u6D88");
+          const check = await runAdb(["-s", device, "shell", `test -f ${quote(source)} && test -r ${quote(source)}`], signal);
+          if (check.code !== 0) throw new Error(check.stderr.trim() || "\u6587\u4EF6\u4E0D\u5B58\u5728\u6216\u65E0\u6743\u8BFB\u53D6");
+          const tempDir = await fs2.mkdtemp(path2.join(path2.dirname(destination), ".softbus-download-"));
+          const tempFile = path2.join(tempDir, "payload");
+          try {
+            const result = await runAdb(["-s", device, "pull", source, tempFile], signal);
+            if (signal?.aborted) throw new Error("\u4E0B\u8F7D\u5DF2\u53D6\u6D88");
+            if (result.code !== 0) throw new Error(result.stderr.trim() || "\u4E0B\u8F7D\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u8BBE\u5907\u8FDE\u63A5");
+            if (!(await fs2.stat(tempFile)).isFile()) throw new Error("\u4E0B\u8F7D\u7ED3\u679C\u4E0D\u662F\u6587\u4EF6");
+            if (keepBoth) return { path: await copyWithUniqueName(tempFile, destination) };
+            await fs2.rename(tempFile, destination);
+            return { path: destination };
+          } finally {
+            await fs2.rm(tempDir, { recursive: true, force: true });
+          }
+        }
+      };
+      return services;
+    }
+    module2.exports = { normalizeRemotePath, buildListCommand, parseFileList, createAndroidFileServices: createAndroidFileServices2 };
+  }
+});
+
 // src/preload/scrcpyServer.cjs
 var require_scrcpyServer = __commonJS({
   "src/preload/scrcpyServer.cjs"(exports2, module2) {
@@ -246,6 +412,7 @@ var require_adbWireless = __commonJS({
 
 // src/preload/services.js
 var fs = require("node:fs");
+var { createAndroidFileServices } = require_androidFiles();
 var path = require("node:path");
 var os = require("node:os");
 var net = require("node:net");
@@ -376,6 +543,7 @@ function killAllProcesses() {
   activeProcesses.clear();
 }
 function spawnAsync(cmd, args, opts, onLog, signal, stdinInput) {
+  const { waitForCloseOnAbort = false, ...spawnOptions } = opts || {};
   return new Promise((resolve) => {
     if (signal && signal.aborted) {
       return resolve({ code: -1, stdout: "", stderr: "Aborted" });
@@ -383,7 +551,7 @@ function spawnAsync(cmd, args, opts, onLog, signal, stdinInput) {
     const hasStdinInput = typeof stdinInput === "string";
     const proc = spawn(cmd, args, {
       stdio: [hasStdinInput ? "pipe" : "ignore", "pipe", "pipe"],
-      ...opts
+      ...spawnOptions
     });
     let stdout = "";
     let stderr = "";
@@ -414,7 +582,8 @@ function spawnAsync(cmd, args, opts, onLog, signal, stdinInput) {
       const onAbort = () => {
         proc.kill();
         activeProcesses.delete(proc);
-        resolve({ code: -1, stdout, stderr: "Aborted" });
+        if (!waitForCloseOnAbort)
+          resolve({ code: -1, stdout, stderr: "Aborted" });
       };
       if (signal.aborted) {
         onAbort();
@@ -514,6 +683,12 @@ async function runWirelessAction(action, args, timeoutMs) {
   return interpretAdbWirelessResult(action, result);
 }
 window.services = {
+  ...createAndroidFileServices((args, signal) => spawnAdbAsync(
+    args,
+    { windowsHide: true, waitForCloseOnAbort: true },
+    null,
+    signal
+  )),
   getPreloadPath() {
     return __filename;
   },

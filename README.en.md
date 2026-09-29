@@ -13,6 +13,7 @@ The interface supports Simplified Chinese and English. It uses the first preferr
 - Use sidebar shortcuts for Back, Home, recent apps, volume, and power; send text, including Chinese, to the device and paste it.
 - Turn off the device display while mirroring and controlling it. Stopping the session attempts to turn the display back on.
 - Record silent MP4 video and choose where to save it when recording stops.
+- Browse shared phone storage in the mirror sidebar, filter files, preview images and text, and download individual or selected files. Optional image thumbnails are available.
 - Set resolution (original, 720p, 1080p), frame rate (uncapped, 30, 60 fps), and video bitrate (4, 8, 16 Mbps). Changing quality restarts the mirror session and is disabled during recording.
 - Discover Android 11+ wireless debugging devices on the same LAN through mDNS, pair with a QR code or six-digit PIN, connect manually with `IP:port`, and automatically reconnect saved devices.
 
@@ -29,6 +30,17 @@ The interface supports Simplified Chinese and English. It uses the first preferr
 3. After the first successful pairing, **无线连接** (Wireless connection) enables automatic discovery and manual `IP:port` connections. Successful addresses reconnect automatically the next time the plugin opens.
 4. Select a device and click **开始投屏** (Start mirroring). The mirror opens in a separate window; return to the plugin window to open another device.
 5. Use the mirror and its sidebar controls. Click **开始录制** (Start recording), then click the recording button again or stop mirroring to open the MP4 save dialog.
+6. Switch the sidebar to **Files** to browse phone files. Switch back to **Controls** for quality settings, shortcuts, and recording.
+
+### Phone files
+
+- Use the **Internal storage**, **Camera**, **Pictures**, **Download**, and **Documents** shortcuts. Click a folder to enter it or **Parent folder** to go back. The filter applies only to the current folder.
+- Click an image or text filename to preview it. Image previews support previous/next navigation, original size, and fit to window. Enable **Show image thumbnails** to load list thumbnails on demand.
+- Click **Download** to choose a destination for one file, or select files and click **Download selected** to choose a local folder. **Select all listed files** selects only files in the filtered list, excluding folders.
+- Batch downloads add a numeric suffix when a destination filename already exists. They continue after individual failures and display a failure list. Cancelling keeps completed downloads; failed or cancelled transfers do not overwrite destination files.
+- After downloading, click **Show in folder** to locate the saved files.
+
+Browsing is limited to accessible shared storage under `/sdcard`; symbolic links are omitted from listings. Image previews are limited to 20 MB. Text previews decode UTF-8 and show up to the first 256 KB. Download larger files or unsupported formats to open them with a local application.
 
 ## Troubleshooting
 
