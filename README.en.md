@@ -26,8 +26,8 @@ The interface supports Simplified Chinese and English. It uses the first preferr
 ## Usage
 
 1. In uTools, search for `投屏`, `安卓投屏`, `安卓镜像`, `screen mirror`, or `scrcpy`.
-2. USB devices appear directly in the device list. The first time you use LAN mirroring, scan the displayed QR code from the phone's wireless debugging page. You can also switch to PIN pairing and enter the displayed pairing address and 6-digit code.
-3. After the first successful pairing, **无线连接** (Wireless connection) enables automatic discovery and manual `IP:port` connections. Successful addresses reconnect automatically the next time the plugin opens.
+2. Wired devices appear first and are selected by default. **Wireless connection (optional)** starts collapsed when a wired device is available; expand it manually if needed. It expands automatically when no wired device is found. The first time you use LAN mirroring, scan the QR code from the phone's wireless debugging page, or switch to PIN pairing and enter the pairing address and 6-digit code.
+3. After the first successful pairing, the wireless panel enables automatic discovery and manual `IP:port` connections. Opening the panel attempts to reconnect saved addresses. Wireless discovery, QR pairing, and automatic reconnection do not start while the panel is collapsed.
 4. Select a device and click **开始投屏** (Start mirroring). The mirror opens in a separate window; return to the plugin window to open another device.
 5. Use the mirror and its sidebar controls. Click **开始录制** (Start recording), then click the recording button again or stop mirroring to open the MP4 save dialog.
 6. Switch the sidebar to **Files** to browse phone files. Switch back to **Controls** for quality settings, shortcuts, and recording.

@@ -1,6 +1,7 @@
 <script lang="ts" setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useTaskRunner } from "../composables/useTaskRunner.js";
+import { isWirelessDevice, useMirrorDevices } from "../composables/useMirrorDevices.js";
 import Statusbar from "../components/Statusbar.vue";
 import LogPanel from "../components/LogPanel.vue";
 import AppSelect from "../components/AppSelect.vue";
@@ -40,12 +41,12 @@ const badgeStatus = computed(() => (mirroring.value ? "running" : status.value))
 // 非投屏态不再留空白徽章：透出 runner 的 未连接/已停止/异常
 const badgeStatusText = computed(() => t(mirroring.value ? "投屏中" : statusText.value));
 
-const devices = ref<any[]>([]);
-const selectedDevice = ref(props.initialDevice);
+const { devices, selectedDevice, wiredDevices, wirelessDevices, orderedDevices, wirelessExpanded, updateDevices } =
+    useMirrorDevices(props);
 const deviceOptions = computed(() => [
     { label: t("请选择设备"), value: "" },
-    ...devices.value.map((device) => ({
-        label: `${device.displayName}（${device.id}）`,
+    ...orderedDevices.value.map((device) => ({
+        label: `${t(isWirelessDevice(device) ? "无线" : "有线")} · ${device.displayName}（${device.id}）`,
         value: device.id,
     })),
 ]);
@@ -272,10 +273,7 @@ const searchDevices = async () => {
         if (result.code === 0) {
             adbMissing.value = false;
             adbDetail.value = "";
-            devices.value = result.devices;
-            if (!selectedDevice.value && result.devices.length === 1) {
-                selectedDevice.value = result.devices[0].id;
-            }
+            updateDevices(result.devices || []);
         } else {
             searchError.value = result.error || "搜索设备失败";
             const adb = await window.services.checkAdbAvailable();
@@ -533,9 +531,8 @@ onBeforeUnmount(() => {
             :status="badgeStatus" :statusText="badgeStatusText" />
         <div class="content">
             <div v-show="!mirroring" class="config-section">
-                <WirelessConnection v-if="!props.standalone" @connected="searchDevices" />
                 <div class="config-row">
-                    <label class="field-label" for="mirror-device">{{ t('目标设备') }}</label>
+                    <label class="field-label" for="mirror-device">{{ t('有线设备优先') }}</label>
                     <AppSelect id="mirror-device" v-model="selectedDevice" class="device-select"
                         :options="deviceOptions" :disabled="mirroring || isSearching || !devices.length" />
                     <button class="btn btn-small" type="button" :disabled="isSearching || mirroring"
@@ -558,7 +555,26 @@ onBeforeUnmount(() => {
                 </div>
                 <p v-else-if="searchError" class="error-text">{{ localizeError(searchError) }}</p>
                 <p v-else-if="devices.length === 0" class="hint">{{ t('未发现设备，请确认 adb 连接后刷新') }}</p>
-                <p v-else-if="!props.standalone" class="hint">{{ t('每台设备会在独立窗口中投屏；可返回此处选择另一台设备继续打开。') }}</p>
+                <p v-else-if="wiredDevices.length" class="hint">{{ t('已发现有线设备，优先使用稳定的 USB 连接。') }}</p>
+                <p v-else-if="!props.standalone" class="hint">{{ t('暂未发现有线设备，可使用下方无线连接。') }}</p>
+                <p v-if="!props.standalone && devices.length" class="hint">{{ t('每台设备会在独立窗口中投屏；可返回此处选择另一台设备继续打开。') }}</p>
+
+                <section v-if="!props.standalone" class="wireless-fallback" :class="{ expanded: wirelessExpanded }">
+                    <button class="wireless-fallback-toggle" type="button"
+                        :aria-expanded="wirelessExpanded" aria-controls="wireless-fallback-panel"
+                        @click="wirelessExpanded = !wirelessExpanded">
+                        <span>
+                            <strong>{{ t('无线连接（备选）') }}</strong>
+                            <small>{{ wirelessDevices.length
+                                ? `${t('已连接无线设备')} · ${wirelessDevices.length}`
+                                : t('有线不可用时再使用') }}</small>
+                        </span>
+                        <span class="wireless-fallback-chevron" aria-hidden="true"></span>
+                    </button>
+                    <div v-if="wirelessExpanded" id="wireless-fallback-panel" class="wireless-fallback-panel">
+                        <WirelessConnection @connected="searchDevices" />
+                    </div>
+                </section>
             </div>
             <div v-if="props.standalone || mirroring" class="mirror-workspace"
                 :class="{ 'sidebar-collapsed': sidebarCollapsed }">
@@ -703,6 +719,73 @@ onBeforeUnmount(() => {
 .device-select {
     flex: 1 1 320px;
     min-width: 0;
+}
+
+.wireless-fallback {
+    overflow: hidden;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-control);
+    background: var(--surface-card);
+}
+
+.wireless-fallback.expanded {
+    border-color: var(--color-primary);
+}
+
+.wireless-fallback-toggle {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 13px 16px;
+    border: 0;
+    background: transparent;
+    color: var(--text-primary);
+    text-align: left;
+    cursor: pointer;
+}
+
+.wireless-fallback-toggle:hover {
+    background: var(--surface-muted);
+}
+
+.wireless-fallback-toggle > span:first-child {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.wireless-fallback-toggle strong {
+    font-size: 14px;
+}
+
+.wireless-fallback-toggle small {
+    color: var(--text-tertiary);
+    font-size: 12px;
+}
+
+.wireless-fallback-chevron {
+    width: 8px;
+    height: 8px;
+    margin-right: 3px;
+    border-right: 2px solid var(--text-tertiary);
+    border-bottom: 2px solid var(--text-tertiary);
+    transform: rotate(45deg);
+    transition: transform .18s ease;
+}
+
+.wireless-fallback.expanded .wireless-fallback-chevron {
+    transform: rotate(225deg);
+}
+
+.wireless-fallback-panel {
+    padding: 0 10px 10px;
+}
+
+.wireless-fallback-panel :deep(.wireless-card) {
+    border-radius: calc(var(--radius-control) - 2px);
+    box-shadow: none;
 }
 
 .mirror-workspace {
