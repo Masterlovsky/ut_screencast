@@ -27,10 +27,13 @@ export function useMirrorDevices(props) {
             selectedDevice.value = devices.value.length === 1 ? devices.value[0].id : "";
         }
 
-        // Mount wireless discovery/pairing only when needed, and preserve a manual collapse while USB is absent.
-        if (wiredDevices.value.length) wirelessExpanded.value = false;
-        else if (!deviceSearchInitialized || hadWiredDevices) wirelessExpanded.value = true;
-        hadWiredDevices = wiredDevices.value.length > 0;
+        // Choose the initial state from USB availability, then preserve the user's choice on refresh.
+        // Keep pairing accessible while adding wireless devices, even when USB is connected.
+        const hasWiredDevices = wiredDevices.value.length > 0;
+        if (!deviceSearchInitialized || hadWiredDevices !== hasWiredDevices) {
+            wirelessExpanded.value = !hasWiredDevices;
+        }
+        hadWiredDevices = hasWiredDevices;
         deviceSearchInitialized = true;
     };
 

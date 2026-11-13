@@ -51,6 +51,20 @@ test("a standalone wireless mirror stays on its requested transport when USB is 
     assert.equal(state.selectedDevice.value, wifiA.id);
 });
 
+test("adding wireless devices with USB connected preserves the expanded pairing panel on refresh", () => {
+    const state = useMirrorDevices({});
+    state.updateDevices([usbA]);
+    state.wirelessExpanded.value = true;
+    state.updateDevices([usbA, wifiA]);
+    assert.equal(state.wirelessExpanded.value, true);
+    state.updateDevices([usbA, wifiA, wifiB]);
+    assert.equal(state.wirelessExpanded.value, true);
+
+    state.wirelessExpanded.value = false;
+    state.updateDevices([usbA, wifiA, wifiB]);
+    assert.equal(state.wirelessExpanded.value, false);
+});
+
 test("wireless fallback opens without USB and respects manual collapse until USB is removed", () => {
     const state = useMirrorDevices({});
     assert.equal(state.wirelessExpanded.value, false); // Wait for device discovery before starting wireless work.

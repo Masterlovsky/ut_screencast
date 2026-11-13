@@ -29,7 +29,7 @@ const pairingCode = ref("");
 const discoveryBusy = ref(false);
 const pairingBusy = ref(false);
 const pairingComplete = ref(false);
-const showRePairing = ref(false);
+const showAdditionalPairing = ref(false);
 const pairingMode = ref<"qr" | "pin">("qr");
 const qrDataUrl = ref("");
 const qrActive = ref(false);
@@ -172,7 +172,7 @@ const stopQrSession = () => {
 
 const completePairing = async (pairedHost: string) => {
     pairingComplete.value = true;
-    showRePairing.value = false;
+    showAdditionalPairing.value = false;
     storage.set(PAIRING_COMPLETE_KEY, true);
     noticeText.value = t("配对成功，正在查找设备");
     const services = await discover();
@@ -266,16 +266,16 @@ const switchPairingMode = (mode: "qr" | "pin") => {
     else stopQrSession();
 };
 
-const toggleRePairing = () => {
-    showRePairing.value = !showRePairing.value;
-    if (showRePairing.value) startQrPairing();
+const toggleAdditionalPairing = () => {
+    showAdditionalPairing.value = !showAdditionalPairing.value;
+    if (showAdditionalPairing.value) startQrPairing();
     else stopQrSession();
 };
 
 const beginPinPairing = (service: MdnsService) => {
     stopQrSession();
     pairingMode.value = "pin";
-    showRePairing.value = true;
+    showAdditionalPairing.value = true;
     selectPairingService(service);
 };
 
@@ -355,17 +355,26 @@ onBeforeUnmount(stopQrSession);
                 <h2>{{ t('无线连接') }}</h2>
                 <p>{{ t(pairingComplete
                     ? '发现、配对或手动连接同一局域网内的 Android 设备'
-                    : '首次使用请先通过 6 位 PIN 完成无线配对') }}</p>
+                    : '首次使用请先通过二维码或 6 位 PIN 完成无线配对') }}</p>
             </div>
-            <button v-if="pairingComplete" class="btn btn-small" type="button" :disabled="discoveryBusy" @click="discover">
-                {{ t(discoveryBusy ? '发现中...' : '刷新发现') }}
-            </button>
+            <div v-if="pairingComplete" class="wireless-heading-actions">
+                <button class="btn btn-small btn-primary" type="button" :disabled="pairingBusy || qrPairingBusy"
+                    :aria-expanded="showAdditionalPairing" aria-controls="wireless-pairing-panel"
+                    @click="toggleAdditionalPairing">
+                    {{ t(showAdditionalPairing ? '取消添加' : '添加无线设备') }}
+                </button>
+                <button class="btn btn-small" type="button" :disabled="discoveryBusy" @click="discover">
+                    {{ t(discoveryBusy ? '发现中...' : '刷新发现') }}
+                </button>
+            </div>
         </div>
 
-        <div v-if="!pairingComplete || showRePairing" class="first-pairing">
-            <div v-if="!pairingComplete" class="pairing-guide">
-                <strong>{{ t('请先完成无线配对') }}</strong>
-                <span>{{ t('配对成功后会自动查找并连接设备，之后才开放自动发现和手动连接。') }}</span>
+        <div v-if="!pairingComplete || showAdditionalPairing" id="wireless-pairing-panel" class="first-pairing">
+            <div class="pairing-guide">
+                <strong>{{ t(pairingComplete ? '添加另一台无线设备' : '请先完成无线配对') }}</strong>
+                <span>{{ t(pairingComplete
+                    ? '在另一台手机上扫码或输入 PIN 配对；已连接的设备可继续投屏，配对成功后可继续添加。'
+                    : '配对成功后会自动查找并连接设备，之后可继续添加其他手机。') }}</span>
             </div>
             <div class="pairing-tabs" role="tablist" :aria-label="t('选择配对方式')">
                 <button type="button" role="tab" :aria-selected="pairingMode === 'qr'"
@@ -394,7 +403,7 @@ onBeforeUnmount(stopQrSession);
             </div>
 
             <form v-else class="wireless-form pairing-form" @submit.prevent="pairDevice">
-                <label for="pairing-address">{{ t(showRePairing ? '重新配对' : '无线配对') }}</label>
+                <label for="pairing-address">{{ t('无线配对') }}</label>
                 <input id="pairing-address" v-model.trim="pairingAddress" class="text-input" type="text"
                     autocomplete="off" :placeholder="t('配对地址，例如 192.168.1.8:37000')" />
                 <input v-model.trim="pairingCode" class="text-input pairing-code" type="text" inputmode="numeric"
@@ -457,9 +466,6 @@ onBeforeUnmount(stopQrSession);
                 </div>
             </div>
 
-            <button class="repair-button" type="button" @click="toggleRePairing">
-                {{ t(showRePairing ? '取消重新配对' : '重新配对') }}
-            </button>
         </template>
 
         <p v-if="noticeText" class="success-text">{{ noticeText }}</p>
@@ -501,6 +507,16 @@ onBeforeUnmount(stopQrSession);
 .wireless-heading p {
     color: var(--text-tertiary);
     font-size: 12px;
+}
+
+.wireless-heading {
+    flex-wrap: wrap;
+}
+
+.wireless-heading-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
 }
 
 .first-pairing,
@@ -668,20 +684,6 @@ onBeforeUnmount(stopQrSession);
 .success-text {
     color: #23824f;
     font-size: 12px;
-}
-
-.repair-button {
-    align-self: flex-start;
-    padding: 0;
-    border: 0;
-    background: transparent;
-    color: var(--text-tertiary);
-    font-size: 11px;
-    cursor: pointer;
-}
-
-.repair-button:hover {
-    color: var(--color-primary);
 }
 
 @media (max-width: 700px) {

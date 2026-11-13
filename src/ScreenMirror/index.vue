@@ -557,17 +557,17 @@ onBeforeUnmount(() => {
                 <p v-else-if="devices.length === 0" class="hint">{{ t('未发现设备，请确认 adb 连接后刷新') }}</p>
                 <p v-else-if="wiredDevices.length" class="hint">{{ t('已发现有线设备，优先使用稳定的 USB 连接。') }}</p>
                 <p v-else-if="!props.standalone" class="hint">{{ t('暂未发现有线设备，可使用下方无线连接。') }}</p>
-                <p v-if="!props.standalone && devices.length" class="hint">{{ t('每台设备会在独立窗口中投屏；可返回此处选择另一台设备继续打开。') }}</p>
+                <p v-if="!props.standalone && devices.length" class="hint">{{ t('可依次选择不同手机并点击“开始投屏”，每台设备会打开独立窗口。') }}</p>
 
                 <section v-if="!props.standalone" class="wireless-fallback" :class="{ expanded: wirelessExpanded }">
                     <button class="wireless-fallback-toggle" type="button"
                         :aria-expanded="wirelessExpanded" aria-controls="wireless-fallback-panel"
                         @click="wirelessExpanded = !wirelessExpanded">
                         <span>
-                            <strong>{{ t('无线连接（备选）') }}</strong>
+                            <strong>{{ t('无线连接') }}</strong>
                             <small>{{ wirelessDevices.length
-                                ? `${t('已连接无线设备')} · ${wirelessDevices.length}`
-                                : t('有线不可用时再使用') }}</small>
+                                ? `${t('已连接无线设备')} · ${wirelessDevices.length} · ${t('可继续添加')}`
+                                : t('扫码配对或手动连接，可添加多台设备') }}</small>
                         </span>
                         <span class="wireless-fallback-chevron" aria-hidden="true"></span>
                     </button>
