@@ -24,22 +24,27 @@ const props = withDefaults(defineProps<{ standalone?: boolean; initialDevice?: s
     standalone: false,
     initialDevice: "",
 });
+const compactNavHeight = 44;
 
-// 投屏是长驻会话，不能用 useTaskRunner.run()（它等待任务完成）；
-// runner 只借 status 徽章/日志能力，连接态用独立的 mirroring ref。
+// Mirroring owns its session. The task runner only provides status and logs.
 const { status, statusText, output, onLog, reset, clearOutput } = useTaskRunner({
     statusTextMap: { idle: "未连接", running: "投屏中", success: "已停止", error: "异常" },
 });
 const mirroring = ref(false);
+const applyingQuality = ref(false);
+const hasVideoFrame = ref(false);
+const awaitingQualityFrame = ref(false);
+const switchingQuality = computed(() => applyingQuality.value || awaitingQualityFrame.value);
+const mirrorViewActive = computed(() => mirroring.value || applyingQuality.value);
 const sidebarCollapsed = ref(false);
 const sidebarTab = ref("controls");
 // 首次启动需推送 scrcpy-server（数秒窗口），期间禁止重复点击开始
 const starting = ref(false);
+let disposed = false;
 // 最近一次意外断开的原因（onEnded 写入，重连成功后清空）；空串 = 无断开
 const lastEndReason = ref("");
-const badgeStatus = computed(() => (mirroring.value ? "running" : status.value));
-// 非投屏态不再留空白徽章：透出 runner 的 未连接/已停止/异常
-const badgeStatusText = computed(() => t(mirroring.value ? "投屏中" : statusText.value));
+const badgeStatus = computed(() => mirrorViewActive.value ? "running" : status.value);
+const badgeStatusText = computed(() => t(switchingQuality.value ? "切换画质中" : mirroring.value ? "投屏中" : statusText.value));
 
 const { devices, selectedDevice, wiredDevices, wirelessDevices, orderedDevices, wirelessExpanded, updateDevices } =
     useMirrorDevices(props);
@@ -62,9 +67,8 @@ const activePointers = new Map();
 const webCodecsSupported = typeof VideoDecoder !== "undefined";
 let parser: { push: (b: Uint8Array) => void } | null = null;
 let decoder: ReturnType<typeof createMirrorDecoder> | null = null;
-// 一个入口页可以同时创建多个投屏窗口；每台设备只保留一个窗口实例。
 const viewerWindows = new Map<string, any>();
-const viewerSidebarStates = new Map<string, string>();
+const viewerLayouts = new Map<string, { sidebar: string; expandedHeight: number }>();
 let removeWindowSizeListener: null | (() => void) = null;
 let lastReportedVideoSize = "";
 
@@ -81,12 +85,9 @@ const fitMirrorWindowToVideo = (size: {
         : viewerWindows.size === 1 ? viewerWindows.values().next().value : null;
     if (!viewerWindow || viewerWindow.isDestroyed?.()) return;
     const sidebarState = size.sidebarCollapsed ? "collapsed" : size.sidebarTab === "files" ? "files" : "controls";
-    const sidebarStateChanged = viewerSidebarStates.has(device) && viewerSidebarStates.get(device) !== sidebarState;
-    viewerSidebarStates.set(device, sidebarState);
     const videoWidth = Number(size?.width);
     const videoHeight = Number(size?.height);
-    if (!(videoWidth > 0 && videoHeight > 0)) return;
-    // 全屏/最大化是用户的明确选择，不主动改变其窗口状态。
+    if (!Number.isFinite(videoWidth) || !Number.isFinite(videoHeight) || videoWidth <= 0 || videoHeight <= 0) return;
     if (viewerWindow.isFullScreen?.() || viewerWindow.isMaximized?.()) return;
 
     const bounds = viewerWindow.getBounds();
@@ -94,21 +95,34 @@ const fitMirrorWindowToVideo = (size: {
     const [outerWidth, outerHeight] = viewerWindow.getSize();
     const [contentWidth, contentHeight] = viewerWindow.getContentSize();
     const frameWidth = Math.max(0, outerWidth - contentWidth);
+    const frameHeight = Math.max(0, outerHeight - contentHeight);
+    const aspectRatio = videoWidth / videoHeight;
+    const previousLayout = viewerLayouts.get(device);
+    const expandedHeight = previousLayout?.sidebar === "collapsed" ? previousLayout.expandedHeight : outerHeight;
+    const keepPosition = size.sidebarCollapsed || (previousLayout && previousLayout.sidebar !== sidebarState);
+    viewerLayouts.set(device, { sidebar: sidebarState, expandedHeight });
 
-    // 根据控制栏或文件栏宽度，为画面追加侧栏和内容边距。
-    const layoutWidth = size.sidebarCollapsed ? 20 : size.sidebarTab === "files" ? 450 : 248;
-    const stageHeight = Math.max(320, contentHeight - 20);
-    const idealContentWidth = Math.round(stageHeight * videoWidth / videoHeight + layoutWidth);
-    const minWidth = Math.min(area.width, 568);
-    const maxWidth = Math.max(minWidth, Math.floor(area.width * 0.96));
-    const targetWidth = Math.min(maxWidth, Math.max(minWidth, idealContentWidth + frameWidth));
-    const targetHeight = Math.min(outerHeight, area.height);
-    // 工具栏切换时固定投屏画面的左边缘，让工具栏向窗口右侧展开；首次连接仍居中。
-    const centeredX = Math.round(area.x + (area.width - targetWidth) / 2);
-    const x = sidebarStateChanged
+    let targetWidth: number;
+    let targetHeight: number;
+    if (size.sidebarCollapsed) {
+        const availableHeight = Math.min(outerHeight, area.height) - frameHeight - compactNavHeight;
+        const fittedHeight = Math.max(1, Math.min(availableHeight, (area.width - frameWidth) / aspectRatio));
+        targetWidth = Math.min(area.width, frameWidth + Math.max(1, Math.round(fittedHeight * aspectRatio)));
+        targetHeight = Math.min(area.height, frameHeight + compactNavHeight + Math.round(fittedHeight));
+    } else {
+        // Include the sidebar, stage gap, and content padding.
+        const layoutWidth = size.sidebarTab === "files" ? 450 : 248;
+        targetHeight = Math.min(expandedHeight, area.height);
+        const stageHeight = Math.max(320, targetHeight - frameHeight - 20);
+        const idealContentWidth = Math.round(stageHeight * aspectRatio + layoutWidth);
+        const minWidth = Math.min(area.width, 568);
+        const maxWidth = Math.max(minWidth, Math.floor(area.width * 0.96));
+        targetWidth = Math.min(maxWidth, Math.max(minWidth, idealContentWidth + frameWidth));
+    }
+    const x = keepPosition
         ? Math.max(area.x, Math.min(bounds.x, area.x + area.width - targetWidth))
-        : centeredX;
-    const y = sidebarStateChanged
+        : Math.round(area.x + (area.width - targetWidth) / 2);
+    const y = keepPosition
         ? Math.max(area.y, Math.min(bounds.y, area.y + area.height - targetHeight))
         : Math.round(area.y + (area.height - targetHeight) / 2);
 
@@ -116,8 +130,7 @@ const fitMirrorWindowToVideo = (size: {
     viewerWindow.setPosition(x, y);
 };
 
-const reportVideoSize = (size: { width: number; height: number }) => {
-    sessionMeta.value = size;
+const reportWindowSize = (size: { width: number; height: number }) => {
     if (!props.standalone || !window.utools?.sendToParent) return;
     const sizeKey = `${size.width}x${size.height}:${sidebarCollapsed.value ? "collapsed" : sidebarTab.value}`;
     if (sizeKey === lastReportedVideoSize) return;
@@ -130,9 +143,18 @@ const reportVideoSize = (size: { width: number; height: number }) => {
     });
 };
 
+const reportVideoSize = (size: { width: number; height: number }) => {
+    sessionMeta.value = size;
+    if (!switchingQuality.value) reportWindowSize(size);
+};
+
 watch([sidebarCollapsed, sidebarTab], () => {
-    if (!props.standalone || !sessionMeta.value) return;
-    reportVideoSize(sessionMeta.value);
+    const canvas = canvasRef.value;
+    if (switchingQuality.value && hasVideoFrame.value && canvas) {
+        reportWindowSize({ width: canvas.width, height: canvas.height });
+    } else if (!switchingQuality.value && sessionMeta.value) {
+        reportWindowSize(sessionMeta.value);
+    }
 });
 
 const openMirrorWindow = () => {
@@ -179,10 +201,11 @@ const openMirrorWindow = () => {
         currentWindow?.moveTop?.();
     });
     viewerWindows.set(device, viewerWindow);
-    viewerSidebarStates.set(device, "controls");
     viewerWindow.on?.("closed", () => {
-        if (viewerWindows.get(device) === viewerWindow) viewerWindows.delete(device);
-        viewerSidebarStates.delete(device);
+        if (viewerWindows.get(device) === viewerWindow) {
+            viewerWindows.delete(device);
+            viewerLayouts.delete(device);
+        }
         if (!viewerWindows.size) {
             removeWindowSizeListener?.();
             removeWindowSizeListener = null;
@@ -285,6 +308,14 @@ const searchDevices = async () => {
     }
 };
 
+const resetPipeline = (preserveFrame = false) => {
+    parser = null;
+    decoder?.reset({ preserveFrame });
+    hasVideoFrame.value = preserveFrame && hasVideoFrame.value;
+    awaitingQualityFrame.value = preserveFrame;
+    sessionMeta.value = null;
+};
+
 const onEnded = (reason: string) => {
     mirroring.value = false;
     activePointers.clear();
@@ -294,77 +325,84 @@ const onEnded = (reason: string) => {
         searchError.value = `会话中断，裸流保留于 ${recordFilePath}（含协议帧头，需工具转换后播放）`;
     }
     clearRecordingState();
-    // 补齐管线拆除：不 reset 的话旧 VideoDecoder 保持打开（反复断连重连会累积泄漏）且画布残留冻结帧
-    decoder?.reset();
-    parser = null;
-    sessionMeta.value = null; // 清死会话坐标：聚焦画布的键盘/指针自然短路，重连瞬间也不会复用旧 meta
+    resetPipeline();
     lastEndReason.value = reason;
     reset();
     onLog(`[mirror] 会话结束: ${reason}\n`);
 };
 
 const startMirror = async () => {
-    if (starting.value || mirroring.value) return;
+    if (disposed || starting.value || mirroring.value) return;
     starting.value = true;
+    let pendingParser: typeof parser = null;
     try {
         if (!props.standalone) {
             if (!selectedDevice.value) return;
             openMirrorWindow();
             return;
         }
-        if (!selectedDevice.value || !canvasRef.value) return;
+        const device = selectedDevice.value;
+        if (!device || !canvasRef.value) return;
         if (!webCodecsSupported) {
             searchError.value = "当前 uTools 内核不支持 WebCodecs，请升级 uTools 后重试";
             return;
         }
-        decoder = createMirrorDecoder({
-            canvas: canvasRef.value,
+        const { scale, maxFps, videoBitRate } = quality;
+        const maxSize = await maxSizeForScale(device, scale);
+        const canvas = canvasRef.value;
+        if (disposed || selectedDevice.value !== device || !canvas) return;
+        const nextDecoder = createMirrorDecoder({
+            canvas,
             onSize: reportVideoSize,
+            onFirstFrame: () => {
+                hasVideoFrame.value = true;
+                awaitingQualityFrame.value = false;
+                reportWindowSize({ width: canvas.width, height: canvas.height });
+            },
         });
-        parser = createVideoStreamParser({
+        decoder = nextDecoder;
+        const nextParser = createVideoStreamParser({
             onSessionMeta: (m) => reportVideoSize({ width: m.width, height: m.height }),
-            // 帧管线围堵：解码器 error 后已关闭，后续每帧 decode() 抛 InvalidStateError；muxer 时间戳违规同理。
-            // 一次抛错若穿透 parser.push 会进 preload 的 socket data 处理器成未捕获异常风暴，这里兜住。
+            // Keep decode and mux errors from escaping into the socket data handler.
             onFrame: (f) => {
                 if (f.config) lastConfigFrame = f;
-                try { decoder?.push(f); feedRecorder(f); }
+                try { nextDecoder.push(f); feedRecorder(f); }
                 catch (e) { console.error("[mirror] frame pipeline error", e); }
             },
         });
+        parser = pendingParser = nextParser;
         const result = await window.services.startScreenMirror(
-            selectedDevice.value, { ...quality }, (buf: Uint8Array) => parser?.push(buf), onEnded, onLog,
-            undefined,
+            device,
+            { maxSize, maxFps, videoBitRate },
+            (buf: Uint8Array) => { if (parser === nextParser) nextParser.push(buf); },
+            (reason: string) => { if (parser === nextParser) onEnded(reason); },
+            onLog,
         );
+        if (disposed || parser !== nextParser) return;
         if (result.code !== 0) {
             searchError.value = result.error || "启动投屏失败";
             return;
         }
         mirroring.value = true;
-        // 新会话设备屏幕必然点亮，同步关屏状态（preload 侧 screenPoweredOff 亦为默认 false）
         screenOff.value = false;
         lastEndReason.value = "";
     } catch (err: any) {
-        // preload 侧抛出的异常（而非返回 code:1）必须显现在 UI，不能成为静默的未处理 rejection
         searchError.value = "启动投屏失败: " + (err?.message || err);
     } finally {
+        if (pendingParser && parser === pendingParser && !mirroring.value) resetPipeline();
         starting.value = false;
     }
 };
 
-const stopMirror = async () => {
-    // 主动停止时若在录制，先走正常停止封装（收流→finalize→保存框→清临时文件，保住完整 MP4）
+const stopMirror = async ({ preserveFrame = false } = {}) => {
     if (isRecording.value) await toggleRecording();
-    // busy 边缘（封装进行中无法再收流）才回落裸流路径：临时文件保留给用户自行处理
     if (isRecording.value) {
         window.utools.showNotification(`${t("录制已中断，裸流保留于")} ${recordFilePath} (${t("含协议帧头，需工具转换后播放")})`);
     }
     mirroring.value = false;
     activePointers.clear();
-    // 先于 await 拆管线：flush 等待期间（0-500ms）迟到的缓冲帧不得经旧 parser/decoder 复活已清空的 sessionMeta
-    decoder?.reset();
-    parser = null;
-    sessionMeta.value = null; // 会话已拆：清坐标让键盘/指针短路，不再向死套接字发送
-    // preload 的 stopScreenMirror 会按 screenPoweredOff 自动点亮设备屏幕
+    // Drop buffered packets before the preload finishes stopping the session.
+    resetPipeline(preserveFrame);
     screenOff.value = false;
     await window.services.stopScreenMirror();
     clearRecordingState();
@@ -372,7 +410,9 @@ const stopMirror = async () => {
 
 // ---- 鼠标操控：canvas pointer/wheel → 设备端触摸/滚轮 ----
 
-const send = (u8) => window.services?.sendMirrorControl(u8);
+const send = (u8) => {
+    if (mirroring.value && !switchingQuality.value) window.services?.sendMirrorControl(u8);
+};
 
 // canvas 以 object-fit: contain 居中，先算出实际显示区，再映射回设备坐标并夹紧到画面内
 const toDevicePoint = (e) => {
@@ -394,7 +434,7 @@ const toDevicePoint = (e) => {
 };
 
 const onPointerDown = (e) => {
-    if (!sessionMeta.value) return;
+    if (!mirroring.value || !sessionMeta.value || switchingQuality.value) return;
     e.preventDefault();
     e.target.setPointerCapture(e.pointerId);
     const point = toDevicePoint(e);
@@ -470,18 +510,24 @@ const onKeyup = (e: KeyboardEvent) => {
     send(encodeInjectKeycode({ action: ACTION_UP, keycode: mapped.keycode, metaState: mapped.metaState }));
 };
 
-const shortcuts: Array<{ name: string; label: string }> = [
-    { name: "back", label: "返回" },
-    { name: "home", label: "Home" },
-    { name: "appSwitch", label: "多任务" },
+const navigationShortcuts = [
+    { name: "back", label: "返回", icon: "M17 5 6 12l11 7z" },
+    { name: "home", label: "主页", icon: "M19 12a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z" },
+    { name: "appSwitch", label: "多任务", icon: "M8 5h8a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H8a3 3 0 0 1-3-3V8a3 3 0 0 1 3-3Z" },
+];
+const shortcuts = [
+    ...navigationShortcuts,
     { name: "volumeDown", label: "音量−" },
     { name: "volumeUp", label: "音量+" },
     { name: "power", label: "电源" },
 ];
 const tapShortcut = (name: string) => {
+    const currentParser = parser;
     const keycode = mapKeyToShortcut(name);
     send(encodeInjectKeycode({ action: ACTION_DOWN, keycode }));
-    setTimeout(() => send(encodeInjectKeycode({ action: ACTION_UP, keycode })), 30);
+    setTimeout(() => {
+        if (parser === currentParser) send(encodeInjectKeycode({ action: ACTION_UP, keycode }));
+    }, 30);
 };
 
 const sendTextValue = ref("");
@@ -499,18 +545,55 @@ const toggleScreenPower = () => {
     send(encodeSetDisplayPower(!screenOff.value));
 };
 
-// ---- 画质调节：scrcpy 的分辨率/帧率/码率参数需进程重启才生效，改动即"停止→按新参数重启" ----
-// 默认采用 1080p；如需更低延迟或更低带宽占用，可手动降到 720p。
-const quality = reactive({ maxSize: 1080, maxFps: 30, videoBitRate: 4000000 });
-const qualityDirty = ref(false);
-watch(quality, () => { qualityDirty.value = true; });
+const qualityPresets = {
+    quality: { label: "质量", settings: { scale: 0.75, maxFps: 60, videoBitRate: 3000000 } },
+    original: { label: "原画", settings: { scale: 1, maxFps: 30, videoBitRate: 4000000 } },
+    smooth: { label: "流畅", settings: { scale: 0.5, maxFps: 60, videoBitRate: 2000000 } },
+};
+const qualityPreset = ref<keyof typeof qualityPresets | "custom">("quality");
+const quality = reactive({ ...qualityPresets.quality.settings });
+const qualityControlsDisabled = computed(() => switchingQuality.value || isRecording.value || !!recordBusyText.value);
+let nativeSize: { device: string; longEdge: number } | null = null;
+
+const maxSizeForScale = async (device: string, scale: number) => {
+    if (scale >= 1) return 0;
+    if (nativeSize?.device !== device) {
+        const size = await window.services.getDeviceScreenSize?.(device)?.catch(() => null);
+        if (size?.code === 0 && size.width > 0 && size.height > 0) {
+            nativeSize = { device, longEdge: Math.max(size.width, size.height) };
+        }
+    }
+    // scrcpy caps the long edge. Fall back to a 2400 px reference if adb cannot report the size.
+    const longEdge = nativeSize?.device === device ? nativeSize.longEdge : 2400;
+    return Math.max(2, Math.round(longEdge * scale / 2) * 2);
+};
 
 const applyQuality = async () => {
-    if (!mirroring.value) return;
-    if (isRecording.value) { searchError.value = "录制中不能调整画质"; return; }
-    await stopMirror();
-    await startMirror(); // startMirror 内部把 quality 传给 options
-    qualityDirty.value = false;
+    if (!mirroring.value || qualityControlsDisabled.value) return;
+    applyingQuality.value = true;
+    searchError.value = "";
+    try {
+        await stopMirror({ preserveFrame: true });
+        await startMirror();
+    } catch (err: any) {
+        searchError.value = "切换画质失败: " + (err?.message || err);
+    } finally {
+        if (!mirroring.value) resetPipeline();
+        applyingQuality.value = false;
+    }
+};
+
+const selectQualityPreset = () => {
+    if (qualityPreset.value === "custom") return;
+    const settings = qualityPresets[qualityPreset.value].settings;
+    if (settings.scale === quality.scale && settings.maxFps === quality.maxFps && settings.videoBitRate === quality.videoBitRate) return;
+    Object.assign(quality, settings);
+    return applyQuality();
+};
+
+const customizeQuality = () => {
+    qualityPreset.value = "custom";
+    return applyQuality();
 };
 
 onMounted(async () => {
@@ -518,6 +601,7 @@ onMounted(async () => {
     if (props.standalone && selectedDevice.value) await startMirror();
 });
 onBeforeUnmount(() => {
+    disposed = true;
     removeWindowSizeListener?.();
     removeWindowSizeListener = null;
     if (props.standalone) stopMirror();
@@ -525,12 +609,12 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-    <div class="container" :class="{ 'is-mirroring': mirroring }">
-        <Statusbar v-if="!props.standalone || !mirroring" logo="sublogos/screencast-logo-v2.png" eyebrow="Android Tools" :title="t('安卓投屏')"
+    <div class="container" :class="{ 'is-mirroring': mirrorViewActive, 'is-compact': mirrorViewActive && sidebarCollapsed }">
+        <Statusbar v-if="!props.standalone || !mirrorViewActive" logo="sublogos/screencast-logo-v2.png" eyebrow="Android Tools" :title="t('安卓投屏')"
             :description="t('在插件窗口内查看并操控 Android 设备')"
             :status="badgeStatus" :statusText="badgeStatusText" />
         <div class="content">
-            <div v-show="!mirroring" class="config-section">
+            <div v-show="!mirrorViewActive" class="config-section">
                 <div class="config-row">
                     <label class="field-label" for="mirror-device">{{ t('有线设备优先') }}</label>
                     <AppSelect id="mirror-device" v-model="selectedDevice" class="device-select"
@@ -576,21 +660,34 @@ onBeforeUnmount(() => {
                     </div>
                 </section>
             </div>
-            <div v-if="props.standalone || mirroring" class="mirror-workspace"
+            <div v-if="props.standalone || mirrorViewActive" class="mirror-workspace"
                 :class="{ 'sidebar-collapsed': sidebarCollapsed }">
                 <div class="mirror-stage">
                     <canvas ref="canvasRef" class="mirror-canvas" tabindex="0"
                         @pointerdown="onPointerDown" @pointermove="onPointerMove"
                         @pointerup="onPointerUp" @pointercancel="onPointerUp" @wheel="onWheel"
                         @keydown="onKeydown" @keyup="onKeyup"></canvas>
-                    <p v-if="!sessionMeta" class="hint mirror-placeholder">{{ t('正在连接设备画面…') }}</p>
+                    <p v-if="!hasVideoFrame" class="hint mirror-placeholder" role="status">{{
+                        t(switchingQuality ? '正在切换画质…' : '正在连接设备画面…')
+                    }}</p>
                 </div>
 
-                <aside v-if="mirroring" v-show="!sidebarCollapsed" class="mirror-sidebar"
+                <nav v-if="mirrorViewActive && sidebarCollapsed" class="compact-nav" :aria-label="t('安卓导航')">
+                    <button v-for="shortcut in navigationShortcuts" :key="shortcut.name" type="button"
+                        :disabled="switchingQuality" :aria-label="t(shortcut.label)" :title="t(shortcut.label)"
+                        @mousedown.prevent @click="tapShortcut(shortcut.name)">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+                            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path :d="shortcut.icon" />
+                        </svg>
+                    </button>
+                </nav>
+
+                <aside v-if="mirrorViewActive" v-show="!sidebarCollapsed" class="mirror-sidebar"
                     :class="{ 'files-sidebar': sidebarTab === 'files' }" :aria-label="t('投屏控制栏')">
                     <div class="mirror-sidebar-head">
                         <div>
-                            <span class="sidebar-eyebrow">{{ t('投屏中') }}</span>
+                            <span class="sidebar-eyebrow" role="status">{{ badgeStatusText }}</span>
                             <strong>{{ t(sidebarTab === 'files' ? '手机文件' : '投屏控制') }}</strong>
                         </div>
                         <span class="live-dot" :title="t('投屏中')"></span>
@@ -603,27 +700,38 @@ onBeforeUnmount(() => {
                     <AndroidFileBrowser v-show="sidebarTab === 'files'" :device="selectedDevice" />
 
                     <template v-if="sidebarTab === 'controls'">
-                    <section class="toolbar-group">
-                        <h2>{{ t('画质') }}</h2>
+                    <section class="toolbar-group" :aria-label="t('画质')">
+                        <label class="sidebar-field"><span>{{ t('画质') }}</span>
+                            <select v-model="qualityPreset" class="text-input" :disabled="qualityControlsDisabled"
+                                @change="selectQualityPreset">
+                                <option v-for="(preset, key) in qualityPresets" :key="key" :value="key">{{ t(preset.label) }}</option>
+                                <option v-if="qualityPreset === 'custom'" value="custom" disabled>{{ t('自定义') }}</option>
+                            </select>
+                        </label>
                         <label class="sidebar-field"><span>{{ t('分辨率') }}</span>
-                            <select v-model.number="quality.maxSize" class="text-input" :disabled="isRecording" @change="applyQuality">
-                                <option :value="0">{{ t('原画') }}</option>
-                                <option :value="720">720p</option>
-                                <option :value="1080">1080p</option>
+                            <select v-model.number="quality.scale" class="text-input" :disabled="qualityControlsDisabled"
+                                @change="customizeQuality">
+                                <option :value="1">100%</option>
+                                <option :value="0.8">80%</option>
+                                <option :value="0.75">75%</option>
+                                <option :value="0.5">50%</option>
                             </select>
                         </label>
                         <label class="sidebar-field"><span>{{ t('帧率') }}</span>
-                            <select v-model.number="quality.maxFps" class="text-input" :disabled="isRecording" @change="applyQuality">
+                            <select v-model.number="quality.maxFps" class="text-input" :disabled="qualityControlsDisabled"
+                                @change="customizeQuality">
                                 <option :value="0">{{ t('不限') }}</option>
                                 <option :value="30">30 fps</option>
                                 <option :value="60">60 fps</option>
                             </select>
                         </label>
                         <label class="sidebar-field"><span>{{ t('码率') }}</span>
-                            <select v-model.number="quality.videoBitRate" class="text-input" :disabled="isRecording" @change="applyQuality">
+                            <select v-model.number="quality.videoBitRate" class="text-input" :disabled="qualityControlsDisabled"
+                                @change="customizeQuality">
+                                <option :value="2000000">2 Mbps</option>
+                                <option :value="3000000">3 Mbps</option>
                                 <option :value="4000000">4 Mbps</option>
                                 <option :value="8000000">8 Mbps</option>
-                                <option :value="16000000">16 Mbps</option>
                             </select>
                         </label>
                     </section>
@@ -632,7 +740,7 @@ onBeforeUnmount(() => {
                         <h2>{{ t('导航按键') }}</h2>
                         <div class="shortcut-grid">
                             <button v-for="s in shortcuts" :key="s.name" class="btn btn-small" type="button"
-                                @mousedown.prevent @click="tapShortcut(s.name)">{{ t(s.label) }}</button>
+                                :disabled="switchingQuality" @mousedown.prevent @click="tapShortcut(s.name)">{{ t(s.label) }}</button>
                         </div>
                     </section>
 
@@ -640,9 +748,9 @@ onBeforeUnmount(() => {
                         <h2>{{ t('设备操作') }}</h2>
                         <div class="sidebar-actions">
                             <button class="btn btn-small" :class="{ 'btn-danger': screenOff }" type="button"
-                                @mousedown.prevent @click="toggleScreenPower">{{ t(screenOff ? '点亮屏幕' : '关屏投射') }}</button>
+                                :disabled="switchingQuality" @mousedown.prevent @click="toggleScreenPower">{{ t(screenOff ? '点亮屏幕' : '关屏投射') }}</button>
                             <button class="btn btn-small" :class="{ 'btn-danger': isRecording }" type="button"
-                                :disabled="!mirroring || !!recordBusyText || !sessionMeta"
+                                :disabled="!mirroring || switchingQuality || !!recordBusyText || !sessionMeta"
                                 @mousedown.prevent @click="toggleRecording">{{
                                     recordBusyText ? t(recordBusyText) : (isRecording ? `● ${t('录制中')} ${fmtTime(recordSeconds)}` : t('开始录制'))
                                 }}</button>
@@ -652,16 +760,17 @@ onBeforeUnmount(() => {
                     <section class="toolbar-group text-send-group">
                         <h2>{{ t('发送文本') }}</h2>
                         <input v-model="sendTextValue" class="text-input mirror-text-input" type="text"
-                            :placeholder="t('支持中文，Enter 发送')" @keyup.enter="sendText" />
-                        <button class="btn btn-small" type="button" :disabled="!sendTextValue"
+                            :placeholder="t('支持中文，Enter 发送')" :disabled="switchingQuality" @keyup.enter="sendText" />
+                        <button class="btn btn-small" type="button" :disabled="switchingQuality || !sendTextValue"
                             @mousedown.prevent @click="sendText">{{ t('发送到设备') }}</button>
                     </section>
 
                     </template>
                     <p v-if="searchError" class="error-text sidebar-error">{{ localizeError(searchError) }}</p>
-                    <button class="btn btn-danger stop-mirror-button" type="button" @click="stopMirror">{{ t('停止投屏') }}</button>
+                    <button class="btn btn-danger stop-mirror-button" type="button" :disabled="applyingQuality"
+                        @click="stopMirror()">{{ t('停止投屏') }}</button>
                 </aside>
-                <button v-if="mirroring" class="sidebar-toggle" type="button"
+                <button v-if="mirrorViewActive" class="sidebar-toggle" type="button"
                     :class="{ 'is-collapsed': sidebarCollapsed }"
                     :title="t(sidebarCollapsed ? '展开工具栏' : '收起工具栏')"
                     :aria-label="t(sidebarCollapsed ? '展开右侧工具栏' : '收起右侧工具栏')"
@@ -670,14 +779,14 @@ onBeforeUnmount(() => {
                     <span class="sidebar-toggle-chevron" aria-hidden="true"></span>
                 </button>
             </div>
-            <div v-if="!mirroring" class="actions">
+            <div v-if="!mirrorViewActive" class="actions">
                 <span v-if="lastEndReason && !mirroring" class="error-text disconnect-reason">{{ t('已断开') }}: {{ localizeError(lastEndReason) }}</span>
                 <button class="btn btn-primary" type="button"
                     :disabled="!selectedDevice || starting || mirroring" @click="startMirror">{{
                         t(starting ? '启动中...' : (lastEndReason ? '重新连接' : '开始投屏'))
                     }}</button>
             </div>
-            <LogPanel v-if="!props.standalone || !mirroring" :content="output" :status="badgeStatus" @clear="clearOutput" />
+            <LogPanel v-if="!props.standalone || !mirrorViewActive" :content="output" :status="badgeStatus" @clear="clearOutput" />
         </div>
     </div>
 </template>
@@ -708,6 +817,10 @@ onBeforeUnmount(() => {
     min-height: 0;
     padding: 10px;
     overflow: hidden;
+}
+
+.is-mirroring.is-compact .content {
+    padding: 0;
 }
 
 .config-section {
@@ -841,6 +954,22 @@ onBeforeUnmount(() => {
     transform: translateX(2px) rotate(225deg);
 }
 
+.sidebar-toggle.is-collapsed {
+    width: 16px;
+    height: 44px;
+    border-radius: 8px 0 0 8px;
+}
+
+.sidebar-toggle.is-collapsed:hover,
+.sidebar-toggle.is-collapsed:focus-visible {
+    width: 24px;
+}
+
+.sidebar-toggle.is-collapsed .sidebar-toggle-chevron {
+    width: 7px;
+    height: 7px;
+}
+
 .mirror-stage {
     position: relative;
     display: flex;
@@ -874,6 +1003,63 @@ onBeforeUnmount(() => {
     height: 100%;
     max-width: 100%;
     max-height: 100%;
+}
+
+.is-compact .sidebar-collapsed {
+    flex-direction: column;
+    gap: 0;
+    min-height: 0;
+}
+
+.is-compact .mirror-stage {
+    min-height: 0;
+    border: 0;
+    border-radius: 0;
+}
+
+.compact-nav {
+    display: grid;
+    flex: 0 0 auto;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    box-sizing: border-box;
+    height: v-bind('compactNavHeight + "px"');
+    border-top: 1px solid #273442;
+    background: #151d26;
+}
+
+.compact-nav button {
+    display: grid;
+    place-items: center;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: #d8e1ea;
+    cursor: pointer;
+}
+
+.compact-nav button:hover:not(:disabled) {
+    background: #202b37;
+    color: #edf3f8;
+}
+
+.compact-nav button:active:not(:disabled) {
+    background: #293746;
+}
+
+.compact-nav button:focus-visible {
+    outline: 2px solid #829ab0;
+    outline-offset: -3px;
+}
+
+.compact-nav button:disabled {
+    opacity: .45;
+    cursor: default;
+}
+
+.compact-nav svg {
+    width: 22px;
+    height: 22px;
 }
 
 .mirror-placeholder {
@@ -966,6 +1152,15 @@ onBeforeUnmount(() => {
     background: #10171f;
     color: #edf3f8;
     font-size: 12px;
+}
+
+.sidebar-field .text-input {
+    padding-inline: 8px;
+    color-scheme: dark;
+}
+
+.sidebar-field .text-input:disabled {
+    opacity: .65;
 }
 
 .shortcut-grid,

@@ -5,7 +5,7 @@ import test from "node:test";
 const require = createRequire(import.meta.url);
 const {
     SCRCPY_VERSION, SCRCPY_SERVER_REMOTE_PATH,
-    buildServerArgs, buildSocketName, formatScid, resolveServerPath,
+    buildServerArgs, buildSocketName, formatScid, resolveServerPath, parseWmSizeOutput,
 } = require("../src/preload/scrcpyServer.cjs");
 
 test("buildServerArgs 默认参数", () => {
@@ -54,4 +54,15 @@ test("默认 SCID 保持 standalone scrcpy socket 兼容", () => {
     assert.equal(formatScid(-1), "-1");
     assert.equal(buildSocketName(), "scrcpy");
     assert.throws(() => formatScid(0x80000000), RangeError);
+});
+
+test("parseWmSizeOutput reads the physical size and prefers an override", () => {
+    assert.deepEqual(parseWmSizeOutput("Physical size: 1080x2400\n"), { width: 1080, height: 2400 });
+    assert.deepEqual(
+        parseWmSizeOutput("Physical size: 1440x3200\r\nOverride size: 1080x2400\r\n"),
+        { width: 1080, height: 2400 },
+    );
+    assert.equal(parseWmSizeOutput(""), null);
+    assert.equal(parseWmSizeOutput("error: no devices found"), null);
+    assert.equal(parseWmSizeOutput("Physical size: 0x0\n"), null);
 });

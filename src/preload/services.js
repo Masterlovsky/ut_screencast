@@ -17,6 +17,7 @@ const {
     buildServerArgs,
     buildSocketName,
     resolveServerPath,
+    parseWmSizeOutput,
 } = require("./scrcpyServer.cjs");
 const {
     resolveBundledAdbDir,
@@ -392,6 +393,17 @@ window.services = {
             "disconnect", ["disconnect", parsedAddress.address], 10000,
         );
         return { ...result, address: parsedAddress.address };
+    },
+
+    async getDeviceScreenSize(device) {
+        if (!device) return { code: 1, error: "未指定设备" };
+        const result = await spawnAdbAsync(
+            ["-s", String(device), "shell", "wm", "size"], { windowsHide: true }, null, AbortSignal.timeout(5000),
+        );
+        if (result.code !== 0) return { code: 1, error: (result.stderr || "").trim() || "wm size 执行失败" };
+        const size = parseWmSizeOutput(result.stdout);
+        if (!size) return { code: 1, error: "无法解析设备分辨率: " + String(result.stdout || "").trim() };
+        return { code: 0, ...size };
     },
 
     async startScreenMirror(device, options, onVideoData, onEnded, onLog, signal) {

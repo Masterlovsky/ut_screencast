@@ -8,13 +8,13 @@ The interface supports Simplified Chinese and English. It uses the first preferr
 
 ## Features
 
-- Open a resizable, full-screen-capable mirror window for each device, with a collapsible toolbar.
+- Open a resizable, full-screen-capable mirror window for each device. Collapse the sidebar to fit the window to the video and show Back, Home, and Recent apps along the bottom.
 - Control the device with clicks, drags, scrolling, multi-touch gestures, and keyboard input while the mirror canvas is focused.
 - Use sidebar shortcuts for Back, Home, recent apps, volume, and power; send text, including Chinese, to the device and paste it.
 - Turn off the device display while mirroring and controlling it. Stopping the session attempts to turn the display back on.
 - Record silent MP4 video and choose where to save it when recording stops.
 - Browse shared phone storage in the mirror sidebar, filter files, preview images and text, and download individual or selected files. Optional image thumbnails are available.
-- Set resolution (original, 720p, 1080p), frame rate (uncapped, 30, 60 fps), and video bitrate (4, 8, 16 Mbps). Changing quality restarts the mirror session and is disabled during recording.
+- Choose Quality (default), Original, or Smooth. Set resolution to 100%, 80%, 75%, or 50% of the device display, or adjust frame rate and bitrate. Manual adjustments are shown as Custom. The previous frame stays visible until the new stream draws a frame. Quality controls are disabled during recording.
 - Discover Android 11+ wireless debugging devices on the same LAN through mDNS, pair with a QR code or six-digit PIN, connect manually with `IP:port`, and automatically reconnect saved devices.
 
 ## Requirements

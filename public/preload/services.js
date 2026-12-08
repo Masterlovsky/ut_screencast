@@ -196,7 +196,7 @@ var require_scrcpyServer = __commonJS({
         "tunnel_forward=true",
         "stay_awake=true",
         "clipboard_autosync=false",
-        // 插件会缓存已推送状态并在同一生命周期内反复重启画质；禁止 server 退出时删掉自身 jar。
+        // Keep the pushed server jar available across quality switches.
         "cleanup=false",
         `scid=${formatScid(scid)}`,
         "log_level=info",
@@ -213,13 +213,23 @@ var require_scrcpyServer = __commonJS({
     function resolveServerPath2(preloadDir) {
       return path2.join(preloadDir, "..", "scrcpy", "scrcpy-server");
     }
+    function parseWmSizeOutput2(text) {
+      const source = String(text || "");
+      const match = /Override size:\s*(\d+)\s*x\s*(\d+)/i.exec(source) || /Physical size:\s*(\d+)\s*x\s*(\d+)/i.exec(source);
+      if (!match) return null;
+      const width = Number(match[1]);
+      const height = Number(match[2]);
+      if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0) return null;
+      return { width, height };
+    }
     module2.exports = {
       SCRCPY_VERSION: SCRCPY_VERSION2,
       SCRCPY_SERVER_REMOTE_PATH: SCRCPY_SERVER_REMOTE_PATH2,
       buildServerArgs: buildServerArgs2,
       buildSocketName: buildSocketName2,
       formatScid,
-      resolveServerPath: resolveServerPath2
+      resolveServerPath: resolveServerPath2,
+      parseWmSizeOutput: parseWmSizeOutput2
     };
   }
 });
@@ -427,7 +437,8 @@ var {
   SCRCPY_SERVER_REMOTE_PATH,
   buildServerArgs,
   buildSocketName,
-  resolveServerPath
+  resolveServerPath,
+  parseWmSizeOutput
 } = require_scrcpyServer();
 var {
   resolveBundledAdbDir,
@@ -777,6 +788,19 @@ window.services = {
       1e4
     );
     return { ...result, address: parsedAddress.address };
+  },
+  async getDeviceScreenSize(device) {
+    if (!device) return { code: 1, error: "\u672A\u6307\u5B9A\u8BBE\u5907" };
+    const result = await spawnAdbAsync(
+      ["-s", String(device), "shell", "wm", "size"],
+      { windowsHide: true },
+      null,
+      AbortSignal.timeout(5e3)
+    );
+    if (result.code !== 0) return { code: 1, error: (result.stderr || "").trim() || "wm size \u6267\u884C\u5931\u8D25" };
+    const size = parseWmSizeOutput(result.stdout);
+    if (!size) return { code: 1, error: "\u65E0\u6CD5\u89E3\u6790\u8BBE\u5907\u5206\u8FA8\u7387: " + String(result.stdout || "").trim() };
+    return { code: 0, ...size };
   },
   async startScreenMirror(device, options, onVideoData, onEnded, onLog, signal) {
     const log = typeof onLog === "function" ? onLog : () => {

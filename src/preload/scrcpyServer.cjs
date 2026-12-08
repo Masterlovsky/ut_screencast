@@ -1,5 +1,3 @@
-// src/preload/scrcpyServer.cjs
-// scrcpy-server v4.1 启动参数与路径解析（纯函数，node --test 可测）。
 const path = require("node:path");
 
 const SCRCPY_VERSION = "4.1";
@@ -24,7 +22,7 @@ function buildServerArgs({ maxSize = 0, maxFps = 0, videoBitRate = 8000000, scid
         "tunnel_forward=true",
         "stay_awake=true",
         "clipboard_autosync=false",
-        // 插件会缓存已推送状态并在同一生命周期内反复重启画质；禁止 server 退出时删掉自身 jar。
+        // Keep the pushed server jar available across quality switches.
         "cleanup=false",
         `scid=${formatScid(scid)}`,
         "log_level=info",
@@ -43,7 +41,18 @@ function resolveServerPath(preloadDir) {
     return path.join(preloadDir, "..", "scrcpy", "scrcpy-server");
 }
 
+function parseWmSizeOutput(text) {
+    const source = String(text || "");
+    const match = /Override size:\s*(\d+)\s*x\s*(\d+)/i.exec(source)
+        || /Physical size:\s*(\d+)\s*x\s*(\d+)/i.exec(source);
+    if (!match) return null;
+    const width = Number(match[1]);
+    const height = Number(match[2]);
+    if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0) return null;
+    return { width, height };
+}
+
 module.exports = {
     SCRCPY_VERSION, SCRCPY_SERVER_REMOTE_PATH,
-    buildServerArgs, buildSocketName, formatScid, resolveServerPath,
+    buildServerArgs, buildSocketName, formatScid, resolveServerPath, parseWmSizeOutput,
 };

@@ -36,3 +36,47 @@ test("Annex-B 关键帧前补入独立的 SPS/PPS config 包", () => {
     assert.deepEqual(Array.from(decoded[0].data), Array.from(new Uint8Array([...config, ...idr])));
     assert.deepEqual(Array.from(decoded[1].data), Array.from(delta));
 });
+
+test("quality changes preserve the previous frame until the new decoder draws", () => {
+    const decoders = [];
+    globalThis.VideoDecoder = class {
+        constructor({ output }) {
+            this.output = output;
+            decoders.push(this);
+        }
+        configure() {}
+        decode() {}
+        close() {}
+    };
+    globalThis.EncodedVideoChunk = class {};
+
+    const events = [];
+    const canvas = {
+        width: 0,
+        height: 0,
+        getContext: () => ({
+            drawImage: (frame) => events.push(`draw ${frame.displayWidth}`),
+            clearRect: () => events.push("clear"),
+        }),
+    };
+    const startDecoder = () => {
+        const decoder = createMirrorDecoder({ canvas, onFirstFrame: () => events.push("ready") });
+        decoder.push({ config: true, data: annexB([0x67, 0x64, 0x00, 0x33]) });
+        decoder.push({ keyFrame: true, pts: 0, data: annexB([0x65]) });
+        return decoder;
+    };
+    const oldDecoder = startDecoder();
+    decoders[0].output({ displayWidth: 1080, displayHeight: 2400, close() {} });
+    oldDecoder.reset({ preserveFrame: true });
+    decoders[0].output({ displayWidth: 720, displayHeight: 1600, close: () => events.push("stale frame closed") });
+    const newDecoder = startDecoder();
+    assert.equal(canvas.width, 1080);
+    assert.deepEqual(events, ["draw 1080", "ready", "stale frame closed"]);
+
+    decoders[1].output({ displayWidth: 540, displayHeight: 1200, close() {} });
+    decoders[1].output({ displayWidth: 540, displayHeight: 1200, close() {} });
+    newDecoder.reset();
+    assert.deepEqual(events, [
+        "draw 1080", "ready", "stale frame closed", "draw 540", "ready", "draw 540", "clear",
+    ]);
+});
