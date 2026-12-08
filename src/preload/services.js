@@ -1,6 +1,7 @@
-// 安卓投屏插件 preload（scrcpy v4.1）。
 const fs = require("node:fs");
-const { createAndroidFileServices } = require("./androidFiles.cjs");
+const { createAndroidFileDialogServices } = require("./androidFiles.cjs");
+const { createRecordingFiles } = require("./recordingFiles.cjs");
+const { parseMirrorWindowSize } = require("./mirrorWindowSize.cjs");
 const path = require("node:path");
 const os = require("node:os");
 const net = require("node:net");
@@ -33,6 +34,19 @@ const {
 } = require("./adbWireless.cjs");
 
 const activeProcesses = new Set();
+const showSaveDialog = window.utools?.showSaveDialog?.bind(window.utools);
+const showOpenDialog = window.utools?.showOpenDialog?.bind(window.utools);
+const dialogs = {
+    save(options) {
+        if (!showSaveDialog) throw new Error("当前环境不支持本地文件选择");
+        return showSaveDialog(options);
+    },
+    open(options) {
+        if (!showOpenDialog) throw new Error("当前环境不支持本地文件选择");
+        return showOpenDialog(options);
+    },
+};
+const recordingFiles = createRecordingFiles(dialogs);
 
 let adbCommand = null;
 
@@ -41,6 +55,7 @@ let adbCommand = null;
 function getAdbCommand() {
     if (adbCommand) return adbCommand;
     adbCommand = "adb";
+    if (process.platform !== "win32") return adbCommand;
     try {
         const bundledDir = resolveBundledAdbDir(__dirname);
         if (fs.existsSync(path.join(bundledDir, "adb.exe"))) {
@@ -89,10 +104,7 @@ function stopMirrorSessionInternal() {
         // 尽力而为，失败不影响退出
         spawnAsync(getAdbCommand(), ["forward", "--remove", "tcp:" + session.port], {}, null, null);
     }
-    if (session.recordStream) {
-        try { session.recordStream.end(); } catch (e) { /* ignore */ }
-        session.recordStream = null;
-    }
+    if (session.capture) recordingFiles.end(session.capture, false);
 }
 
 async function stopMirrorSessionAndWait() {
@@ -309,15 +321,18 @@ async function runWirelessAction(action, args, timeoutMs) {
 
 // Expose Node.js capabilities to the renderer through the window object.
 window.services = {
-    ...createAndroidFileServices((args, signal) => spawnAdbAsync(
+    ...createAndroidFileDialogServices((args, signal) => spawnAdbAsync(
         args, { windowsHide: true, waitForCloseOnAbort: true }, null, signal,
-    )),
+    ), dialogs),
     getPreloadPath() {
         return __filename;
     },
     onMirrorWindowSizeRequest(callback) {
         if (!ipcRenderer || typeof callback !== "function") return () => {};
-        const listener = (_event, payload) => callback(payload);
+        const listener = (_event, payload) => {
+            const size = parseMirrorWindowSize(payload);
+            if (size) callback(size);
+        };
         ipcRenderer.on("mirror-window-size", listener);
         return () => ipcRenderer.removeListener("mirror-window-size", listener);
     },
@@ -534,7 +549,8 @@ window.services = {
                     }
                     const forwardVideo = (chunk) => {
                         push(new Uint8Array(chunk));
-                        if (mirrorSession?.recordStream) mirrorSession.recordStream.write(chunk);
+                        const capture = mirrorSession?.videoSocket === video ? mirrorSession.capture : null;
+                        if (capture && !capture.stream.destroyed) capture.stream.write(chunk);
                     };
                     video.off("data", collectVideo);
                     for (const chunk of pendingVideoChunks) forwardVideo(chunk);
@@ -558,7 +574,7 @@ window.services = {
 
             mirrorSession = {
                 device, port, serverProcess, videoSocket, controlSocket,
-                onEnded, screenPoweredOff: false, recordStream: null,
+                onEnded, screenPoweredOff: false, capture: null,
                 onAbort: null, signal: null,
             };
             const session = mirrorSession;
@@ -620,46 +636,34 @@ window.services = {
         return { code: 0 };
     },
 
-    async startMirrorRecording() {
+    startMirrorRecording() {
         const session = mirrorSession;
         if (!session) return { code: 1, error: "投屏未启动" };
-        if (session.recordStream) return { code: 1, error: "已在录制中" };
-        const file = path.join(os.tmpdir(), "softbus-mirror-" + Date.now() + ".h264");
-        const stream = fs.createWriteStream(file);
-        // 写盘失败（磁盘满/路径失效）不得升级为 preload 未捕获异常：放弃录制并销毁流
-        stream.on("error", () => { try { stream.destroy(); } catch (e) { /* ignore */ } });
-        session.recordStream = stream;
-        session.recordFilePath = file;
-        return { code: 0, path: file };
-    },
-
-    async stopMirrorRecording() {
-        const session = mirrorSession;
-        const stream = session?.recordStream;
-        if (!stream) return { code: 1, error: "未在录制" };
-        // 先摘引用再 end：end 落盘期间视频回调看到的 recordStream 已为 null，杜绝 write-after-end
-        session.recordStream = null;
-        await new Promise((resolve) => {
-            if (stream.destroyed) return resolve();
-            stream.once("close", resolve);
-            stream.end();
-        });
-        return { code: 0, path: session.recordFilePath };
-    },
-
-    async writeMirrorFile(pathStr, u8) {
-        await fs.promises.writeFile(pathStr, u8);
-        return { code: 0 };
-    },
-
-    async deleteTempFile(pathStr) {
-        // 只允许删 %TEMP%\softbus-mirror- 开头的文件，绝不碰用户路径
-        const norm = path.resolve(pathStr);
-        if (!norm.startsWith(path.join(os.tmpdir(), "softbus-mirror-"))) {
-            return { code: 1, error: "refuse to delete non-mirror temp file" };
+        if (session.capture) return { code: 1, error: "已在录制中" };
+        try {
+            const capture = recordingFiles.begin();
+            session.capture = capture;
+            return { code: 0, id: capture.id, path: capture.file };
+        } catch (err) {
+            return { code: 1, error: err.message || String(err) };
         }
-        await fs.promises.rm(norm, { force: true });
+    },
+
+    async stopMirrorRecording(id) {
+        const session = mirrorSession;
+        const capture = session?.capture;
+        if (!capture || capture.id !== id) return { code: 1, error: "未在录制" };
+        session.capture = null;
+        await recordingFiles.end(capture);
         return { code: 0 };
+    },
+
+    saveMirrorRecording(bytes, locale) {
+        return recordingFiles.save(bytes, locale);
+    },
+
+    discardMirrorRecording(id) {
+        return recordingFiles.discard(id);
     },
 
     killAll() {

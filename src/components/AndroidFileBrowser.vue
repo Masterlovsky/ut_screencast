@@ -1,5 +1,5 @@
 <script setup>
-import { t, localizeError } from "../i18n.js";
+import { language, t, localizeError } from "../i18n.js";
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import AndroidFileThumbnail from "./AndroidFileThumbnail.vue";
 
@@ -127,12 +127,9 @@ async function download(entry) {
     batchFailures.value = [];
     batchProgress.value = null;
     try {
-        // Android names may contain characters Windows cannot save.
-        let name = entry.name.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/[. ]+$/, "") || "download";
-        if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)) name = "_" + name;
-        const destination = await window.utools.showSaveDialog({ title: t("下载手机文件"), defaultPath: name });
-        if (!destination || controller.signal.aborted) return;
-        const result = await window.services.downloadAndroidFile(props.device, entry.path, destination, controller.signal);
+        const result = await window.services.downloadAndroidFile(props.device, entry.path, controller.signal, language.value);
+        if (result.code !== 0) throw new Error(result.error);
+        if (result.selectionCancelled) return;
         if (!controller.signal.aborted) {
             savedPath.value = result.path;
             notice.value = t("下载完成");
@@ -159,14 +156,13 @@ async function downloadSelected() {
     batchFailures.value = [];
     batchProgress.value = null;
     try {
-        const directories = await window.utools.showOpenDialog({ title: t("选择批量下载保存目录"), properties: ["openDirectory", "createDirectory"] });
-        if (!directories?.[0] || controller.signal.aborted) return;
-        const result = await window.services.downloadAndroidFiles(device, paths, directories[0], progress => {
+        const result = await window.services.downloadAndroidFiles(device, paths, progress => {
             if (controller.signal.aborted || props.device !== device) return;
             batchProgress.value = progress;
             downloading.value = progress.name || t("正在保存文件…");
-        }, controller.signal);
-        if (props.device !== device) return;
+        }, controller.signal, language.value);
+        if (result.code !== 0) throw new Error(result.error);
+        if (result.selectionCancelled || props.device !== device) return;
         for (const item of result.successes) selectedPaths.value.delete(item.source);
         savedPath.value = result.successes[0]?.path || "";
         batchFailures.value = result.failures;

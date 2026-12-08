@@ -7,12 +7,136 @@ var __commonJS = (cb, mod) => function __require() {
   }
 };
 
+// src/preload/localOutput.cjs
+var require_localOutput = __commonJS({
+  "src/preload/localOutput.cjs"(exports2, module2) {
+    var fs2 = require("node:fs/promises");
+    var path2 = require("node:path");
+    var blockedExtensions = new Set(
+      "action app appimage apk bash bat bin cmd com command cpl csh deb desktop dll dmg exe fish gadget hta jar js jse ksh lnk mjs msi msp pkg pl ps1 psd1 psm1 py rb reg rpm run scr scpt scptd sh sys url vb vbe vbs workflow wsc wsf wsh zsh".split(" ")
+    );
+    function checkedAbsolutePath(value) {
+      if (typeof value !== "string" || !path2.isAbsolute(value) || /[\x00-\x1f]/.test(value) || value.split(/[\\/]/).includes("..")) {
+        throw new Error("\u672C\u5730\u4FDD\u5B58\u8DEF\u5F84\u65E0\u6548");
+      }
+      if (process.platform === "win32") {
+        const root = path2.parse(value).root;
+        if (!/^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+[\\/])/i.test(root) || /^[\\/]{2}[?.][\\/]/.test(value) || value.slice(root.length).split(/[\\/]/).some((part) => /[<>:"|?*]|[. ]$/.test(part) || /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part))) {
+          throw new Error("\u672C\u5730\u4FDD\u5B58\u8DEF\u5F84\u65E0\u6548");
+        }
+      }
+      return path2.resolve(value);
+    }
+    var isWithin = (base, target) => {
+      const relative = path2.relative(base, target);
+      return !path2.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path2.sep);
+    };
+    function rejectSystemDirectory(directory) {
+      const root = path2.parse(directory).root;
+      const parts = path2.relative(root, directory).toLowerCase().split(path2.sep);
+      const deniedRoots = process.platform === "win32" ? [
+        path2.join(root, "Windows"),
+        path2.join(root, "Program Files"),
+        path2.join(root, "Program Files (x86)"),
+        path2.join(root, "ProgramData"),
+        path2.join(root, "System Volume Information"),
+        path2.join(root, "$Recycle.Bin"),
+        ...[process.env.SystemRoot, process.env.ProgramFiles, process.env["ProgramFiles(x86)"], process.env.ProgramData].filter((value) => value && path2.isAbsolute(value))
+      ] : [
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib32",
+        "/lib64",
+        "/usr",
+        "/etc",
+        "/boot",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/root",
+        "/opt",
+        "/run",
+        "/var/lib",
+        "/var/log",
+        "/var/run",
+        "/var/spool",
+        "/System",
+        "/Library",
+        "/Applications",
+        "/private/etc",
+        "/private/var/db",
+        "/private/var/log",
+        "/private/var/root",
+        "/private/var/run",
+        "/private/var/spool"
+      ];
+      const startupDir = /(?:^|\/)(?:\.ssh|\.config\/(?:autostart|systemd)|library\/launchagents|start menu\/programs\/startup)(?:\/|$)/;
+      if (directory === root || deniedRoots.some((base) => isWithin(base, directory)) || parts.some((part) => part.endsWith(".app")) || startupDir.test(parts.join("/"))) {
+        throw new Error("\u4E0D\u80FD\u4FDD\u5B58\u5230\u7CFB\u7EDF\u6216\u542F\u52A8\u76EE\u5F55");
+      }
+    }
+    async function getOutputDirectory(value) {
+      const requested = checkedAbsolutePath(value);
+      rejectSystemDirectory(requested);
+      let canonical;
+      try {
+        canonical = await fs2.realpath(requested);
+      } catch (err) {
+        if (err.code === "ENOENT" || err.code === "ENOTDIR") throw new Error("\u8BF7\u9009\u62E9\u5DF2\u5B58\u5728\u7684\u4FDD\u5B58\u76EE\u5F55");
+        throw err;
+      }
+      checkedAbsolutePath(canonical);
+      rejectSystemDirectory(canonical);
+      const stat = await fs2.stat(canonical, { bigint: true });
+      if (!stat.isDirectory()) throw new Error("\u8BF7\u9009\u62E9\u5DF2\u5B58\u5728\u7684\u4FDD\u5B58\u76EE\u5F55");
+      return { path: canonical, dev: stat.dev, ino: stat.ino };
+    }
+    async function verifyOutputDirectory(directory) {
+      const current = await getOutputDirectory(directory.path);
+      if (directory.path !== current.path || directory.dev !== current.dev || directory.ino !== current.ino)
+        throw new Error("\u4FDD\u5B58\u76EE\u5F55\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9");
+    }
+    function checkOutputFilename(name, kind) {
+      const dot = name.lastIndexOf(".");
+      const extension = dot < 0 ? "" : name.slice(dot + 1).toLowerCase();
+      if (kind === "recording" && (dot <= 0 || extension !== "mp4")) throw new Error("\u5F55\u50CF\u53EA\u80FD\u4FDD\u5B58\u4E3A .mp4 \u6587\u4EF6");
+      if (kind === "download" && blockedExtensions.has(extension)) throw new Error("\u4E0D\u80FD\u4FDD\u5B58\u4E3A\u53EF\u6267\u884C\u6587\u4EF6\u6216\u811A\u672C");
+    }
+    async function getOutputFile(value, kind, directory) {
+      const requested = checkedAbsolutePath(value);
+      const filename = path2.basename(requested);
+      checkOutputFilename(filename, kind);
+      directory ??= await getOutputDirectory(path2.dirname(requested));
+      return { path: path2.join(directory.path, filename), directory };
+    }
+    async function verifyOutputFile(destination) {
+      await verifyOutputDirectory(destination.directory);
+      const existing = await fs2.lstat(destination.path).catch((err) => {
+        if (err.code !== "ENOENT") throw err;
+      });
+      if (existing && !existing.isFile()) throw new Error("\u76EE\u6807\u5FC5\u987B\u662F\u666E\u901A\u6587\u4EF6");
+    }
+    async function stageOutput(directory, write) {
+      await verifyOutputDirectory(directory);
+      const staging = await fs2.mkdtemp(path2.join(directory.path, ".screencast-"));
+      try {
+        return await write(path2.join(staging, "payload"));
+      } finally {
+        await fs2.rm(staging, { recursive: true, force: true });
+      }
+    }
+    module2.exports = { checkOutputFilename, getOutputDirectory, getOutputFile, stageOutput, verifyOutputFile, verifyOutputDirectory };
+  }
+});
+
 // src/preload/androidFiles.cjs
 var require_androidFiles = __commonJS({
   "src/preload/androidFiles.cjs"(exports2, module2) {
     var fs2 = require("node:fs/promises");
     var path2 = require("node:path");
     var { constants } = require("node:fs");
+    var { getOutputDirectory, getOutputFile, stageOutput, verifyOutputDirectory, verifyOutputFile } = require_localOutput();
     function localFilename(remotePath) {
       let name = path2.posix.basename(remotePath).replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/[. ]+$/, "") || "download";
       if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)) name = "_" + name;
@@ -64,26 +188,49 @@ var require_androidFiles = __commonJS({
       }
       return entries.sort((a, b) => Number(b.isDirectory) - Number(a.isDirectory) || a.name.localeCompare(b.name, "zh-CN"));
     }
-    function createAndroidFileServices2(runAdb) {
+    function createAndroidFileServices(runAdb) {
       const checkDevice = (deviceId) => {
         if (typeof deviceId !== "string" || !deviceId.trim() || deviceId.includes("\0"))
           throw new Error("\u8BF7\u5148\u8FDE\u63A5\u624B\u673A");
         return deviceId;
       };
+      async function downloadFile(device, source, destination, signal, keepBoth) {
+        if (!keepBoth) await verifyOutputFile(destination);
+        if (signal?.aborted) throw new Error("\u4E0B\u8F7D\u5DF2\u53D6\u6D88");
+        const check = await runAdb(["-s", device, "shell", `test -f ${quote(source)} && test -r ${quote(source)}`], signal);
+        if (check.code !== 0) throw new Error(check.stderr.trim() || "\u6587\u4EF6\u4E0D\u5B58\u5728\u6216\u65E0\u6743\u8BFB\u53D6");
+        return stageOutput(destination.directory, async (staged) => {
+          const result = await runAdb(["-s", device, "pull", source, staged], signal);
+          if (signal?.aborted) throw new Error("\u4E0B\u8F7D\u5DF2\u53D6\u6D88");
+          if (result.code !== 0) throw new Error(result.stderr.trim() || "\u4E0B\u8F7D\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u8BBE\u5907\u8FDE\u63A5");
+          const stat = await fs2.lstat(staged);
+          if (!stat.isFile()) throw new Error("\u4E0B\u8F7D\u7ED3\u679C\u4E0D\u662F\u6587\u4EF6");
+          if (process.platform !== "win32") await fs2.chmod(staged, stat.mode & 438);
+          if (keepBoth) {
+            await verifyOutputDirectory(destination.directory);
+            if (signal?.aborted) throw new Error("\u4E0B\u8F7D\u5DF2\u53D6\u6D88");
+            return { path: await copyWithUniqueName(staged, destination.path) };
+          }
+          await verifyOutputFile(destination);
+          if (signal?.aborted) throw new Error("\u4E0B\u8F7D\u5DF2\u53D6\u6D88");
+          await fs2.rename(staged, destination.path);
+          return { path: destination.path };
+        });
+      }
       const services = {
         async downloadAndroidFiles(deviceId, remotePaths, outputDir, onProgress, signal) {
           const device = checkDevice(deviceId);
           if (!Array.isArray(remotePaths) || !remotePaths.length) throw new Error("\u8BF7\u5148\u52FE\u9009\u6587\u4EF6");
           const sources = [...new Set(remotePaths.map(normalizeRemotePath))];
-          if (!outputDir || !path2.isAbsolute(outputDir) || !(await fs2.stat(outputDir)).isDirectory())
-            throw new Error("\u8BF7\u9009\u62E9\u672C\u5730\u4FDD\u5B58\u76EE\u5F55");
+          const directory = await getOutputDirectory(outputDir);
           const result = { total: sources.length, successes: [], failures: [], cancelled: false };
           for (const source of sources) {
             if (signal?.aborted) break;
             const completed = result.successes.length + result.failures.length;
             onProgress?.({ completed, total: sources.length, name: path2.posix.basename(source) });
             try {
-              const downloaded = await services.downloadAndroidFile(device, source, path2.join(outputDir, localFilename(source)), signal, true);
+              const destination = await getOutputFile(path2.join(directory.path, localFilename(source)), "download", directory);
+              const downloaded = await downloadFile(device, source, destination, signal, true);
               result.successes.push({ source, path: downloaded.path });
             } catch (err) {
               if (signal?.aborted) break;
@@ -145,31 +292,189 @@ var require_androidFiles = __commonJS({
             signal?.removeEventListener("abort", abort);
           }
         },
-        async downloadAndroidFile(deviceId, remotePath, destination, signal, keepBoth = false) {
+        async downloadAndroidFile(deviceId, remotePath, destination, signal) {
           const device = checkDevice(deviceId);
           const source = normalizeRemotePath(remotePath);
-          if (!destination || !path2.isAbsolute(destination)) throw new Error("\u8BF7\u9009\u62E9\u672C\u5730\u4FDD\u5B58\u4F4D\u7F6E");
-          if (signal?.aborted) throw new Error("\u4E0B\u8F7D\u5DF2\u53D6\u6D88");
-          const check = await runAdb(["-s", device, "shell", `test -f ${quote(source)} && test -r ${quote(source)}`], signal);
-          if (check.code !== 0) throw new Error(check.stderr.trim() || "\u6587\u4EF6\u4E0D\u5B58\u5728\u6216\u65E0\u6743\u8BFB\u53D6");
-          const tempDir = await fs2.mkdtemp(path2.join(path2.dirname(destination), ".softbus-download-"));
-          const tempFile = path2.join(tempDir, "payload");
-          try {
-            const result = await runAdb(["-s", device, "pull", source, tempFile], signal);
-            if (signal?.aborted) throw new Error("\u4E0B\u8F7D\u5DF2\u53D6\u6D88");
-            if (result.code !== 0) throw new Error(result.stderr.trim() || "\u4E0B\u8F7D\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u8BBE\u5907\u8FDE\u63A5");
-            if (!(await fs2.stat(tempFile)).isFile()) throw new Error("\u4E0B\u8F7D\u7ED3\u679C\u4E0D\u662F\u6587\u4EF6");
-            if (keepBoth) return { path: await copyWithUniqueName(tempFile, destination) };
-            await fs2.rename(tempFile, destination);
-            return { path: destination };
-          } finally {
-            await fs2.rm(tempDir, { recursive: true, force: true });
-          }
+          return downloadFile(device, source, await getOutputFile(destination, "download"), signal, false);
         }
       };
       return services;
     }
-    module2.exports = { normalizeRemotePath, buildListCommand, parseFileList, createAndroidFileServices: createAndroidFileServices2 };
+    function createAndroidFileDialogServices2(runAdb, dialogs2) {
+      const files = createAndroidFileServices(runAdb);
+      return {
+        listAndroidFiles: files.listAndroidFiles,
+        previewAndroidFile: files.previewAndroidFile,
+        async downloadAndroidFile(device, remotePath, signal, locale) {
+          try {
+            const source = normalizeRemotePath(remotePath);
+            if (signal?.aborted) throw new Error("\u4E0B\u8F7D\u5DF2\u53D6\u6D88");
+            const destination = await dialogs2.save({
+              title: locale === "zh-CN" ? "\u4E0B\u8F7D\u624B\u673A\u6587\u4EF6" : "Download phone file",
+              defaultPath: localFilename(source),
+              properties: ["showOverwriteConfirmation"]
+            });
+            if (destination == null) return { code: 0, selectionCancelled: true };
+            return { code: 0, ...await files.downloadAndroidFile(device, source, destination, signal) };
+          } catch (err) {
+            return { code: 1, error: err.message || String(err) };
+          }
+        },
+        async downloadAndroidFiles(device, remotePaths, onProgress, signal, locale) {
+          try {
+            if (signal?.aborted) throw new Error("\u4E0B\u8F7D\u5DF2\u53D6\u6D88");
+            const selection = await dialogs2.open({
+              title: locale === "zh-CN" ? "\u9009\u62E9\u6279\u91CF\u4E0B\u8F7D\u4FDD\u5B58\u76EE\u5F55" : "Choose a folder for batch download",
+              properties: ["openDirectory", "createDirectory"]
+            });
+            if (selection == null || Array.isArray(selection) && !selection.length)
+              return { code: 0, selectionCancelled: true };
+            if (!Array.isArray(selection)) throw new Error("\u672C\u5730\u4FDD\u5B58\u8DEF\u5F84\u65E0\u6548");
+            const progress = typeof onProgress === "function" ? onProgress : void 0;
+            return { code: 0, ...await files.downloadAndroidFiles(device, remotePaths, selection[0], progress, signal) };
+          } catch (err) {
+            return { code: 1, error: err.message || String(err) };
+          }
+        }
+      };
+    }
+    module2.exports = { normalizeRemotePath, buildListCommand, parseFileList, createAndroidFileServices, createAndroidFileDialogServices: createAndroidFileDialogServices2 };
+  }
+});
+
+// src/preload/recordingFiles.cjs
+var require_recordingFiles = __commonJS({
+  "src/preload/recordingFiles.cjs"(exports2, module2) {
+    var fs2 = require("node:fs");
+    var os2 = require("node:os");
+    var path2 = require("node:path");
+    var { randomUUID } = require("node:crypto");
+    var { types } = require("node:util");
+    var { getOutputFile, stageOutput, verifyOutputFile } = require_localOutput();
+    var fileTypeBoxes = /* @__PURE__ */ new Set(["ftyp", "moov", "mdat", "free", "skip", "wide"]);
+    function readBoxes(data, start, end) {
+      const boxes = [];
+      for (let offset = start; offset < end; ) {
+        if (end - offset < 8 || boxes.length >= 64) return null;
+        const type = data.toString("latin1", offset + 4, offset + 8);
+        let length = data.readUInt32BE(offset);
+        let header = 8;
+        if (length === 1) {
+          header = 16;
+          if (end - offset < header) return null;
+          length = Number(data.readBigUInt64BE(offset + 8));
+        }
+        if (length < header || length > end - offset) return null;
+        boxes.push({ type, start: offset + header, end: offset + length });
+        offset += length;
+      }
+      return boxes;
+    }
+    function isMirrorMp4(data) {
+      const boxes = readBoxes(data, 0, data.length);
+      if (boxes?.[0]?.type !== "ftyp" || boxes.some((box) => !fileTypeBoxes.has(box.type))) return false;
+      const [ftyp] = boxes;
+      if (ftyp.end - ftyp.start < 8 || (ftyp.end - ftyp.start) % 4 !== 0 || !/^(?:isom|iso[2-9]|mp4[12]|avc1)$/.test(data.toString("latin1", ftyp.start, ftyp.start + 4))) return false;
+      const one = (list, type) => {
+        const matches = list?.filter((box) => box.type === type);
+        return matches?.length === 1 ? matches[0] : void 0;
+      };
+      const children = (box) => box && readBoxes(data, box.start, box.end);
+      const movie = children(one(boxes, "moov"));
+      const mediaData = one(boxes, "mdat");
+      if (!one(boxes, "ftyp") || !mediaData || mediaData.start === mediaData.end || !one(movie, "mvhd")) return false;
+      const track = children(one(movie, "trak"));
+      const media = children(one(track, "mdia"));
+      const handler = one(media, "hdlr");
+      if (!handler || handler.end - handler.start < 12 || data.toString("latin1", handler.start + 8, handler.start + 12) !== "vide") return false;
+      const mediaInfo = children(one(media, "minf"));
+      const table = children(one(mediaInfo, "stbl"));
+      const description = one(table, "stsd");
+      if (!description || description.end - description.start < 8 || data.readUInt32BE(description.start + 4) !== 1) return false;
+      const sampleEntries = readBoxes(data, description.start + 8, description.end);
+      return sampleEntries?.length === 1 && one(sampleEntries, "avc1") !== void 0;
+    }
+    function createRecordingFiles2(dialogs2) {
+      const captures = /* @__PURE__ */ new Map();
+      function begin() {
+        const id = randomUUID();
+        const directory = fs2.mkdtempSync(path2.join(os2.tmpdir(), "softbus-mirror-"));
+        const file = path2.join(directory, "recording.h264");
+        const stream = fs2.createWriteStream(file, { flags: "wx", mode: 384 });
+        const capture = { id, file, stream, closing: false };
+        capture.closed = new Promise((resolve) => {
+          stream.on("error", () => {
+          });
+          stream.once("close", resolve);
+        });
+        captures.set(id, capture);
+        return capture;
+      }
+      function end(capture, retainForDiscard = true) {
+        if (!retainForDiscard) captures.delete(capture.id);
+        capture.closing = true;
+        if (!capture.stream.destroyed) capture.stream.end();
+        return capture.closed;
+      }
+      return {
+        begin,
+        end,
+        async discard(id) {
+          const capture = captures.get(id);
+          if (!capture?.closing) return { code: 1, error: "\u5F55\u50CF\u4E34\u65F6\u6587\u4EF6\u65E0\u6548" };
+          try {
+            await capture.closed;
+            await fs2.promises.rm(capture.file, { force: true });
+            await fs2.promises.rmdir(path2.dirname(capture.file));
+            captures.delete(id);
+            return { code: 0 };
+          } catch (err) {
+            return { code: 1, error: err.message };
+          }
+        },
+        async save(bytes, locale) {
+          try {
+            if (!types.isUint8Array(bytes)) throw new Error("\u5F55\u50CF\u5185\u5BB9\u4E0D\u662F\u6709\u6548\u7684 MP4 \u6587\u4EF6");
+            const data = Buffer.from(new Uint8Array(bytes).buffer);
+            if (!isMirrorMp4(data)) throw new Error("\u5F55\u50CF\u5185\u5BB9\u4E0D\u662F\u6709\u6548\u7684 MP4 \u6587\u4EF6");
+            const selected = await dialogs2.save({
+              title: locale === "zh-CN" ? "\u4FDD\u5B58\u6295\u5C4F\u5F55\u50CF" : "Save mirror recording",
+              defaultPath: `screen-mirror-${(/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-")}.mp4`,
+              filters: [{ name: "MP4", extensions: ["mp4"] }],
+              properties: ["showOverwriteConfirmation"]
+            });
+            if (selected == null) return { code: 0, cancelled: true };
+            const destination = await getOutputFile(selected, "recording");
+            await verifyOutputFile(destination);
+            await stageOutput(destination.directory, async (staged) => {
+              await fs2.promises.writeFile(staged, data, { flag: "wx", mode: 384 });
+              await verifyOutputFile(destination);
+              await fs2.promises.rename(staged, destination.path);
+            });
+            return { code: 0 };
+          } catch (err) {
+            return { code: 1, error: err.message || String(err) };
+          }
+        }
+      };
+    }
+    module2.exports = { createRecordingFiles: createRecordingFiles2 };
+  }
+});
+
+// src/preload/mirrorWindowSize.cjs
+var require_mirrorWindowSize = __commonJS({
+  "src/preload/mirrorWindowSize.cjs"(exports2, module2) {
+    var maxVideoDimension = 8192;
+    function parseMirrorWindowSize2(payload) {
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+      const { device, width, height, sidebarCollapsed = false, sidebarTab = "controls" } = payload;
+      if (typeof device !== "string" || device.length > 256 || !/^[^\s\x00-\x1f\x7f]+$/u.test(device)) return null;
+      if (![width, height].every((value) => Number.isInteger(value) && value > 0 && value <= maxVideoDimension)) return null;
+      if (typeof sidebarCollapsed !== "boolean" || !["controls", "files"].includes(sidebarTab)) return null;
+      return { device, width, height, sidebarCollapsed, sidebarTab };
+    }
+    module2.exports = { parseMirrorWindowSize: parseMirrorWindowSize2 };
   }
 });
 
@@ -422,7 +727,9 @@ var require_adbWireless = __commonJS({
 
 // src/preload/services.js
 var fs = require("node:fs");
-var { createAndroidFileServices } = require_androidFiles();
+var { createAndroidFileDialogServices } = require_androidFiles();
+var { createRecordingFiles } = require_recordingFiles();
+var { parseMirrorWindowSize } = require_mirrorWindowSize();
 var path = require("node:path");
 var os = require("node:os");
 var net = require("node:net");
@@ -453,10 +760,24 @@ var {
   validateQrPairingCredentials
 } = require_adbWireless();
 var activeProcesses = /* @__PURE__ */ new Set();
+var showSaveDialog = window.utools?.showSaveDialog?.bind(window.utools);
+var showOpenDialog = window.utools?.showOpenDialog?.bind(window.utools);
+var dialogs = {
+  save(options) {
+    if (!showSaveDialog) throw new Error("\u5F53\u524D\u73AF\u5883\u4E0D\u652F\u6301\u672C\u5730\u6587\u4EF6\u9009\u62E9");
+    return showSaveDialog(options);
+  },
+  open(options) {
+    if (!showOpenDialog) throw new Error("\u5F53\u524D\u73AF\u5883\u4E0D\u652F\u6301\u672C\u5730\u6587\u4EF6\u9009\u62E9");
+    return showOpenDialog(options);
+  }
+};
+var recordingFiles = createRecordingFiles(dialogs);
 var adbCommand = null;
 function getAdbCommand() {
   if (adbCommand) return adbCommand;
   adbCommand = "adb";
+  if (process.platform !== "win32") return adbCommand;
   try {
     const bundledDir = resolveBundledAdbDir(__dirname);
     if (fs.existsSync(path.join(bundledDir, "adb.exe"))) {
@@ -509,13 +830,7 @@ function stopMirrorSessionInternal() {
   if (session.port) {
     spawnAsync(getAdbCommand(), ["forward", "--remove", "tcp:" + session.port], {}, null, null);
   }
-  if (session.recordStream) {
-    try {
-      session.recordStream.end();
-    } catch (e) {
-    }
-    session.recordStream = null;
-  }
+  if (session.capture) recordingFiles.end(session.capture, false);
 }
 async function stopMirrorSessionAndWait() {
   const session = mirrorSession;
@@ -694,19 +1009,22 @@ async function runWirelessAction(action, args, timeoutMs) {
   return interpretAdbWirelessResult(action, result);
 }
 window.services = {
-  ...createAndroidFileServices((args, signal) => spawnAdbAsync(
+  ...createAndroidFileDialogServices((args, signal) => spawnAdbAsync(
     args,
     { windowsHide: true, waitForCloseOnAbort: true },
     null,
     signal
-  )),
+  ), dialogs),
   getPreloadPath() {
     return __filename;
   },
   onMirrorWindowSizeRequest(callback) {
     if (!ipcRenderer || typeof callback !== "function") return () => {
     };
-    const listener = (_event, payload) => callback(payload);
+    const listener = (_event, payload) => {
+      const size = parseMirrorWindowSize(payload);
+      if (size) callback(size);
+    };
     ipcRenderer.on("mirror-window-size", listener);
     return () => ipcRenderer.removeListener("mirror-window-size", listener);
   },
@@ -957,7 +1275,8 @@ window.services = {
           }
           const forwardVideo = (chunk) => {
             push(new Uint8Array(chunk));
-            if (mirrorSession?.recordStream) mirrorSession.recordStream.write(chunk);
+            const capture = mirrorSession?.videoSocket === video ? mirrorSession.capture : null;
+            if (capture && !capture.stream.destroyed) capture.stream.write(chunk);
           };
           video.off("data", collectVideo);
           for (const chunk of pendingVideoChunks) forwardVideo(chunk);
@@ -988,7 +1307,7 @@ window.services = {
         controlSocket,
         onEnded,
         screenPoweredOff: false,
-        recordStream: null,
+        capture: null,
         onAbort: null,
         signal: null
       };
@@ -1054,45 +1373,31 @@ window.services = {
     if (mirrorSession === session) await stopMirrorSessionAndWait();
     return { code: 0 };
   },
-  async startMirrorRecording() {
+  startMirrorRecording() {
     const session = mirrorSession;
     if (!session) return { code: 1, error: "\u6295\u5C4F\u672A\u542F\u52A8" };
-    if (session.recordStream) return { code: 1, error: "\u5DF2\u5728\u5F55\u5236\u4E2D" };
-    const file = path.join(os.tmpdir(), "softbus-mirror-" + Date.now() + ".h264");
-    const stream = fs.createWriteStream(file);
-    stream.on("error", () => {
-      try {
-        stream.destroy();
-      } catch (e) {
-      }
-    });
-    session.recordStream = stream;
-    session.recordFilePath = file;
-    return { code: 0, path: file };
-  },
-  async stopMirrorRecording() {
-    const session = mirrorSession;
-    const stream = session?.recordStream;
-    if (!stream) return { code: 1, error: "\u672A\u5728\u5F55\u5236" };
-    session.recordStream = null;
-    await new Promise((resolve) => {
-      if (stream.destroyed) return resolve();
-      stream.once("close", resolve);
-      stream.end();
-    });
-    return { code: 0, path: session.recordFilePath };
-  },
-  async writeMirrorFile(pathStr, u8) {
-    await fs.promises.writeFile(pathStr, u8);
-    return { code: 0 };
-  },
-  async deleteTempFile(pathStr) {
-    const norm = path.resolve(pathStr);
-    if (!norm.startsWith(path.join(os.tmpdir(), "softbus-mirror-"))) {
-      return { code: 1, error: "refuse to delete non-mirror temp file" };
+    if (session.capture) return { code: 1, error: "\u5DF2\u5728\u5F55\u5236\u4E2D" };
+    try {
+      const capture = recordingFiles.begin();
+      session.capture = capture;
+      return { code: 0, id: capture.id, path: capture.file };
+    } catch (err) {
+      return { code: 1, error: err.message || String(err) };
     }
-    await fs.promises.rm(norm, { force: true });
+  },
+  async stopMirrorRecording(id) {
+    const session = mirrorSession;
+    const capture = session?.capture;
+    if (!capture || capture.id !== id) return { code: 1, error: "\u672A\u5728\u5F55\u5236" };
+    session.capture = null;
+    await recordingFiles.end(capture);
     return { code: 0 };
+  },
+  saveMirrorRecording(bytes, locale) {
+    return recordingFiles.save(bytes, locale);
+  },
+  discardMirrorRecording(id) {
+    return recordingFiles.discard(id);
   },
   killAll() {
     killAllProcesses();

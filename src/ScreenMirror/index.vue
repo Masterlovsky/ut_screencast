@@ -1,6 +1,7 @@
 <script lang="ts" setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useTaskRunner } from "../composables/useTaskRunner.js";
+import { useMirrorRecording } from "../composables/useMirrorRecording.js";
 import { isWirelessDevice, useMirrorDevices } from "../composables/useMirrorDevices.js";
 import Statusbar from "../components/Statusbar.vue";
 import LogPanel from "../components/LogPanel.vue";
@@ -12,12 +13,11 @@ import { createVideoStreamParser } from "../utils/scrcpy/streamParser.js";
 import { createMirrorDecoder } from "./videoDecoder.js";
 import {
     encodeInjectTouchEvent, encodeScrollEvent,
-    encodeInjectKeycode, encodeSetClipboard, encodeSetDisplayPower, encodeResetVideo,
+    encodeInjectKeycode, encodeSetClipboard, encodeSetDisplayPower,
     wheelDeltaToScrollTicks,
     ACTION_DOWN, ACTION_UP, ACTION_MOVE, BUTTON_PRIMARY,
 } from "../utils/scrcpy/controlMessages.js";
 import { mapKeyboardEvent, mapKeyToShortcut } from "../utils/scrcpy/keycodes.js";
-import { createMp4Recorder } from "../utils/scrcpy/recordingMux.js";
 import { t, localizeError } from "../i18n.js";
 
 const props = withDefaults(defineProps<{ standalone?: boolean; initialDevice?: string }>(), {
@@ -213,76 +213,10 @@ const openMirrorWindow = () => {
     });
 };
 
-// ---- 录屏保存：live-feed 帧实时喂 mp4 muxer，停止时封装保存并清理临时裸流 ----
-const isRecording = ref(false);
-const recordSeconds = ref(0);
-const recordBusyText = ref("");
-let recordTimer: number | ReturnType<typeof setInterval> | null = null;
-let muxRecorder: ReturnType<typeof createMp4Recorder> | null = null;
-let recordFilePath = "";          // startMirrorRecording 返回的临时裸流路径
-let lastConfigFrame: any = null;  // 最近一个 config 帧（含 SPS/PPS），中途开录时补喂
-
-// onFrame 分流：缓存 config 帧；录制时同步喂 muxer（帧对象 data 是 parser 子数组，引用安全）
-const feedRecorder = (frame: any) => muxRecorder?.addFrame(frame);
-
-// 会话终止时的录制兜底：清计时器并摘掉 muxer 与 lastConfigFrame（防跨会话陈旧 SPS/PPS 流入新会话录制）
-const clearRecordingState = () => {
-    if (recordTimer) { clearInterval(recordTimer); recordTimer = null; }
-    isRecording.value = false;
-    // 兜底清 busy 文本：录制启动 IPC 窗口期会话死亡（onEnded 先于 IPC 返回）时不致卡死
-    // "正在启动录制..."，否则录制按钮跨会话永久禁用
-    recordBusyText.value = "";
-    muxRecorder = null;
-    lastConfigFrame = null;
-};
-
-const toggleRecording = async () => {
-    if (recordBusyText.value) return;
-    if (!isRecording.value) {
-        // 防抖：等待 IPC 期间按钮即禁用，双击不再退化为 立刻开始→立刻停止→弹零帧保存框
-        recordBusyText.value = "正在启动录制...";
-        const result = await window.services.startMirrorRecording();
-        if (result.code !== 0) {
-            searchError.value = result.error || "无法开始录制";
-            recordBusyText.value = "";
-            return;
-        }
-        recordFilePath = result.path;
-        muxRecorder = createMp4Recorder({ width: sessionMeta.value!.width, height: sessionMeta.value!.height });
-        if (lastConfigFrame) muxRecorder.addFrame(lastConfigFrame); // 中途开录也必须有 SPS/PPS 才能 finalize
-        isRecording.value = true;
-        // scrcpy 4.1 的 RESET_VIDEO 会让编码器立即重新输出 config + IDR。
-        // 这样录像无需等待下一次周期关键帧，短录像也能从可独立解码的帧开始。
-        window.services.sendMirrorControl(encodeResetVideo());
-        recordSeconds.value = 0;
-        recordTimer = setInterval(() => { recordSeconds.value += 1; }, 1000);
-        recordBusyText.value = "";
-        return;
-    }
-    // 停止：收流 → 直接 finalize（帧已实时喂入 muxer）→ 保存 → 清理临时裸流
-    recordBusyText.value = "正在封装 MP4...";
-    if (recordTimer) { clearInterval(recordTimer); recordTimer = null; }
-    await window.services.stopMirrorRecording();
-    isRecording.value = false;
-    try {
-        const mp4 = muxRecorder!.finalize();
-        muxRecorder = null; // 立即摘引用：保存对话框期间视频流仍在推进，迟到的 addFrame 会对已 finalize 的 muxer 抛错
-        const savePath = await window.utools.showSaveDialog({
-            title: t("保存投屏录像"),
-            defaultPath: `screen-mirror-${new Date().toISOString().replace(/[:.]/g, "-")}.mp4`,
-        });
-        if (savePath) {
-            await window.services.writeMirrorFile(savePath, mp4);
-            window.utools.showNotification(t("录像已保存"));
-        }
-        await window.services.deleteTempFile(recordFilePath);
-    } catch (err: any) {
-        searchError.value = "封装失败: " + (err?.message || err);
-    } finally {
-        recordBusyText.value = "";
-        muxRecorder = null;
-    }
-};
+const {
+    isRecording, recordSeconds, recordBusyText, feedRecorder,
+    toggleRecording, recordingInterrupted, resetRecording,
+} = useMirrorRecording(sessionMeta, (error: string) => { searchError.value = error; });
 
 const fmtTime = (s: number) =>
     `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
@@ -319,12 +253,7 @@ const resetPipeline = (preserveFrame = false) => {
 const onEnded = (reason: string) => {
     mirroring.value = false;
     activePointers.clear();
-    // 录制中会话断开：preload 会话已拆（stopMirrorRecording 只会返回“未在录制”），
-    // 不能再走停止封装流程；用开录时记下的 recordFilePath 提示用户裸流位置，临时文件保留
-    if (isRecording.value) {
-        searchError.value = `会话中断，裸流保留于 ${recordFilePath}（含协议帧头，需工具转换后播放）`;
-    }
-    clearRecordingState();
+    recordingInterrupted();
     resetPipeline();
     lastEndReason.value = reason;
     reset();
@@ -365,7 +294,6 @@ const startMirror = async () => {
             onSessionMeta: (m) => reportVideoSize({ width: m.width, height: m.height }),
             // Keep decode and mux errors from escaping into the socket data handler.
             onFrame: (f) => {
-                if (f.config) lastConfigFrame = f;
                 try { nextDecoder.push(f); feedRecorder(f); }
                 catch (e) { console.error("[mirror] frame pipeline error", e); }
             },
@@ -389,23 +317,24 @@ const startMirror = async () => {
     } catch (err: any) {
         searchError.value = "启动投屏失败: " + (err?.message || err);
     } finally {
-        if (pendingParser && parser === pendingParser && !mirroring.value) resetPipeline();
+        if (pendingParser && parser === pendingParser && !mirroring.value) {
+            resetRecording();
+            resetPipeline();
+        }
         starting.value = false;
     }
 };
 
 const stopMirror = async ({ preserveFrame = false } = {}) => {
     if (isRecording.value) await toggleRecording();
-    if (isRecording.value) {
-        window.utools.showNotification(`${t("录制已中断，裸流保留于")} ${recordFilePath} (${t("含协议帧头，需工具转换后播放")})`);
-    }
+    if (isRecording.value) recordingInterrupted();
     mirroring.value = false;
     activePointers.clear();
     // Drop buffered packets before the preload finishes stopping the session.
     resetPipeline(preserveFrame);
     screenOff.value = false;
     await window.services.stopScreenMirror();
-    clearRecordingState();
+    resetRecording();
 };
 
 // ---- 鼠标操控：canvas pointer/wheel → 设备端触摸/滚轮 ----
@@ -624,14 +553,14 @@ onBeforeUnmount(() => {
                 </div>
                 <div v-if="adbMissing" class="adb-guide">
                     <h2>{{ t('adb 不可用') }}</h2>
-                    <p>{{ t('插件已内置 adb，但本次运行失败；请查看下方错误详情。如内置文件缺失或无法复制，可手动安装 Android Platform Tools 并将 adb 加入 PATH：') }}</p>
+                    <p>{{ t('无法运行 adb。请查看下方错误详情，或手动安装 Android Platform Tools。') }}</p>
                     <p v-if="adbDetail" class="error-text">{{ localizeError(adbDetail) }}</p>
                     <ol>
                         <li>{{ t('下载 Platform Tools：') }}
                             <a href="https://developer.android.com/tools/releases/platform-tools" target="_blank"
                                 rel="noopener">{{ t('官方下载页') }}</a>
                         </li>
-                        <li>{{ t('解压到固定目录（如 D:\\platform-tools），将该目录加入系统环境变量 PATH') }}</li>
+                        <li>{{ t('将 Platform Tools 解压到固定目录，并将该目录加入 PATH') }}</li>
                         <li>{{ t('重启 uTools 以继承新的 PATH，然后点击「重新检测」') }}</li>
                     </ol>
                     <button class="btn btn-small" type="button" :disabled="isSearching" @click="searchDevices">{{
@@ -642,6 +571,7 @@ onBeforeUnmount(() => {
                 <p v-else-if="wiredDevices.length" class="hint">{{ t('已发现有线设备，优先使用稳定的 USB 连接。') }}</p>
                 <p v-else-if="!props.standalone" class="hint">{{ t('暂未发现有线设备，可使用下方无线连接。') }}</p>
                 <p v-if="!props.standalone && devices.length" class="hint">{{ t('可依次选择不同手机并点击“开始投屏”，每台设备会打开独立窗口。') }}</p>
+                <p v-if="!props.standalone && !adbMissing" class="hint">{{ t('macOS/Linux 需自行安装 Platform Tools，并确保 adb 在 PATH 中。') }}</p>
 
                 <section v-if="!props.standalone" class="wireless-fallback" :class="{ expanded: wirelessExpanded }">
                     <button class="wireless-fallback-toggle" type="button"
@@ -767,7 +697,7 @@ onBeforeUnmount(() => {
 
                     </template>
                     <p v-if="searchError" class="error-text sidebar-error">{{ localizeError(searchError) }}</p>
-                    <button class="btn btn-danger stop-mirror-button" type="button" :disabled="applyingQuality"
+                    <button class="btn btn-danger stop-mirror-button" type="button" :disabled="applyingQuality || !!recordBusyText"
                         @click="stopMirror()">{{ t('停止投屏') }}</button>
                 </aside>
                 <button v-if="mirrorViewActive" class="sidebar-toggle" type="button"

@@ -1,6 +1,7 @@
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { constants } = require("node:fs");
+const { getOutputDirectory, getOutputFile, stageOutput, verifyOutputDirectory, verifyOutputFile } = require("./localOutput.cjs");
 
 function localFilename(remotePath) {
     let name = path.posix.basename(remotePath).replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/[. ]+$/, "") || "download";
@@ -72,20 +73,45 @@ function createAndroidFileServices(runAdb) {
             throw new Error("请先连接手机");
         return deviceId;
     };
+
+    async function downloadFile(device, source, destination, signal, keepBoth) {
+        if (!keepBoth) await verifyOutputFile(destination);
+        if (signal?.aborted) throw new Error("下载已取消");
+        const check = await runAdb(["-s", device, "shell", `test -f ${quote(source)} && test -r ${quote(source)}`], signal);
+        if (check.code !== 0) throw new Error(check.stderr.trim() || "文件不存在或无权读取");
+        return stageOutput(destination.directory, async staged => {
+            const result = await runAdb(["-s", device, "pull", source, staged], signal);
+            if (signal?.aborted) throw new Error("下载已取消");
+            if (result.code !== 0) throw new Error(result.stderr.trim() || "下载失败，请检查设备连接");
+            const stat = await fs.lstat(staged);
+            if (!stat.isFile()) throw new Error("下载结果不是文件");
+            if (process.platform !== "win32") await fs.chmod(staged, stat.mode & 0o666);
+            if (keepBoth) {
+                await verifyOutputDirectory(destination.directory);
+                if (signal?.aborted) throw new Error("下载已取消");
+                return { path: await copyWithUniqueName(staged, destination.path) };
+            }
+            await verifyOutputFile(destination);
+            if (signal?.aborted) throw new Error("下载已取消");
+            await fs.rename(staged, destination.path);
+            return { path: destination.path };
+        });
+    }
+
     const services = {
         async downloadAndroidFiles(deviceId, remotePaths, outputDir, onProgress, signal) {
             const device = checkDevice(deviceId);
             if (!Array.isArray(remotePaths) || !remotePaths.length) throw new Error("请先勾选文件");
             const sources = [...new Set(remotePaths.map(normalizeRemotePath))];
-            if (!outputDir || !path.isAbsolute(outputDir) || !(await fs.stat(outputDir)).isDirectory())
-                throw new Error("请选择本地保存目录");
+            const directory = await getOutputDirectory(outputDir);
             const result = { total: sources.length, successes: [], failures: [], cancelled: false };
             for (const source of sources) {
                 if (signal?.aborted) break;
                 const completed = result.successes.length + result.failures.length;
                 onProgress?.({ completed, total: sources.length, name: path.posix.basename(source) });
                 try {
-                    const downloaded = await services.downloadAndroidFile(device, source, path.join(outputDir, localFilename(source)), signal, true);
+                    const destination = await getOutputFile(path.join(directory.path, localFilename(source)), "download", directory);
+                    const downloaded = await downloadFile(device, source, destination, signal, true);
                     result.successes.push({ source, path: downloaded.path });
                 } catch (err) {
                     if (signal?.aborted) break;
@@ -150,30 +176,52 @@ function createAndroidFileServices(runAdb) {
                 signal?.removeEventListener("abort", abort);
             }
         },
-        async downloadAndroidFile(deviceId, remotePath, destination, signal, keepBoth = false) {
+        async downloadAndroidFile(deviceId, remotePath, destination, signal) {
             const device = checkDevice(deviceId);
             const source = normalizeRemotePath(remotePath);
-            if (!destination || !path.isAbsolute(destination)) throw new Error("请选择本地保存位置");
-            if (signal?.aborted) throw new Error("下载已取消");
-            const check = await runAdb(["-s", device, "shell", `test -f ${quote(source)} && test -r ${quote(source)}`], signal);
-            if (check.code !== 0) throw new Error(check.stderr.trim() || "文件不存在或无权读取");
-            // Stage beside the destination: failed/cancelled transfers never truncate an existing file.
-            const tempDir = await fs.mkdtemp(path.join(path.dirname(destination), ".softbus-download-"));
-            const tempFile = path.join(tempDir, "payload");
-            try {
-                const result = await runAdb(["-s", device, "pull", source, tempFile], signal);
-                if (signal?.aborted) throw new Error("下载已取消");
-                if (result.code !== 0) throw new Error(result.stderr.trim() || "下载失败，请检查设备连接");
-                if (!(await fs.stat(tempFile)).isFile()) throw new Error("下载结果不是文件");
-                if (keepBoth) return { path: await copyWithUniqueName(tempFile, destination) };
-                await fs.rename(tempFile, destination);
-                return { path: destination };
-            } finally {
-                await fs.rm(tempDir, { recursive: true, force: true });
-            }
+            return downloadFile(device, source, await getOutputFile(destination, "download"), signal, false);
         },
     };
     return services;
 }
 
-module.exports = { normalizeRemotePath, buildListCommand, parseFileList, createAndroidFileServices };
+function createAndroidFileDialogServices(runAdb, dialogs) {
+    const files = createAndroidFileServices(runAdb);
+    return {
+        listAndroidFiles: files.listAndroidFiles,
+        previewAndroidFile: files.previewAndroidFile,
+        async downloadAndroidFile(device, remotePath, signal, locale) {
+            try {
+                const source = normalizeRemotePath(remotePath);
+                if (signal?.aborted) throw new Error("下载已取消");
+                const destination = await dialogs.save({
+                    title: locale === "zh-CN" ? "下载手机文件" : "Download phone file",
+                    defaultPath: localFilename(source),
+                    properties: ["showOverwriteConfirmation"],
+                });
+                if (destination == null) return { code: 0, selectionCancelled: true };
+                return { code: 0, ...await files.downloadAndroidFile(device, source, destination, signal) };
+            } catch (err) {
+                return { code: 1, error: err.message || String(err) };
+            }
+        },
+        async downloadAndroidFiles(device, remotePaths, onProgress, signal, locale) {
+            try {
+                if (signal?.aborted) throw new Error("下载已取消");
+                const selection = await dialogs.open({
+                    title: locale === "zh-CN" ? "选择批量下载保存目录" : "Choose a folder for batch download",
+                    properties: ["openDirectory", "createDirectory"],
+                });
+                if (selection == null || (Array.isArray(selection) && !selection.length))
+                    return { code: 0, selectionCancelled: true };
+                if (!Array.isArray(selection)) throw new Error("本地保存路径无效");
+                const progress = typeof onProgress === "function" ? onProgress : undefined;
+                return { code: 0, ...await files.downloadAndroidFiles(device, remotePaths, selection[0], progress, signal) };
+            } catch (err) {
+                return { code: 1, error: err.message || String(err) };
+            }
+        },
+    };
+}
+
+module.exports = { normalizeRemotePath, buildListCommand, parseFileList, createAndroidFileServices, createAndroidFileDialogServices };

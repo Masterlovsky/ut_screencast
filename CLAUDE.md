@@ -24,11 +24,11 @@ bundled `public/preload/services.js` stays in sync.
 
 ## Runtime Dependencies
 
-- adb is bundled in `public/adb/` (Windows x64 platform-tools); the preload
+- adb is bundled in `public/adb/` (Windows x64 platform-tools); on Windows the preload
   materializes it to `%TEMP%\ut-screencast-adb-<sizes>\` (asar-safe) and falls
   back to PATH adb only if the bundled copy is missing/broken (UI shows a
   setup guide then). To upgrade adb, replace the three files in `public/adb/`
-  — the size-signature temp dir auto-invalidates.
+  — the size-signature temp dir auto-invalidates. macOS and Linux use adb from PATH.
 - Devices must have USB debugging enabled.
 
 ## Architecture
@@ -58,8 +58,10 @@ Main `window.services` APIs:
 - `getConnectedDevices(onLog, signal)`
 - `startScreenMirror(device, options, onVideoData, onEnded, onLog, signal)`
 - `sendMirrorControl(u8)` / `stopScreenMirror()`
-- `startMirrorRecording()` / `stopMirrorRecording()`
-- `writeMirrorFile(path, u8)` / `deleteTempFile(path)`
+- `startMirrorRecording()` / `stopMirrorRecording(id)` for the raw recovery stream
+- `saveMirrorRecording(bytes, locale)` opens the native save dialog and validates the MP4
+- `discardMirrorRecording(id)` deletes a completed raw recovery stream
+- Android file download methods open native dialogs and validate the selected destinations
 - `killAll()`
 
 `public/scrcpy/scrcpy-server` is the Apache-2.0 scrcpy server jar; keep
@@ -76,7 +78,6 @@ Single feature `screenMirror` in `public/plugin.json`; keywords: 投屏 / 安卓
 - Mirror session logic contains hard-won race handling (session identity
   checks, socket ready retries via dummy byte, record stream teardown order).
   Refactor with care and keep regression tests green.
-- `deleteTempFile` only removes `%TEMP%\softbus-mirror-*` files — never widen
-  this guard.
+- Recording cleanup accepts an ID for a known capture created inside the system temp directory.
 - This plugin was extracted from an internal toolbox project; keep an eye on
   syncing mirror-related fixes between the two repos.

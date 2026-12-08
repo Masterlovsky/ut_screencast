@@ -19,7 +19,7 @@ The interface supports Simplified Chinese and English. It uses the first preferr
 
 ## Requirements
 
-- The current package targets **Windows x64** and includes Windows adb binaries. If bundled adb files are missing or cannot be copied to a temporary directory, the plugin uses `adb` from the system `PATH`. This package does not include macOS or Linux adb binaries, so it should not be assumed to work on those platforms as distributed.
+- The package bundles adb for **Windows x64** and falls back to `adb` on the system `PATH` if it cannot copy the bundled files. On **macOS and Linux**, install Android Platform Tools and make sure uTools can find `adb` on its `PATH`.
 - uTools with a WebCodecs-capable runtime. Upgrade uTools if the plugin reports that WebCodecs is unavailable.
 - An Android device with **USB debugging** enabled and the computer authorized on the device. An existing wireless adb connection can also be used.
 
@@ -38,6 +38,7 @@ The interface supports Simplified Chinese and English. It uses the first preferr
 - Use the **Internal storage**, **Camera**, **Pictures**, **Download**, and **Documents** shortcuts. Click a folder to enter it or **Parent folder** to go back. The filter applies only to the current folder.
 - Click an image or text filename to preview it. Image previews support previous/next navigation, original size, and fit to window. Enable **Show image thumbnails** to load list thumbnails on demand.
 - Click **Download** to choose a destination for one file, or select files and click **Download selected** to choose a local folder. **Select all listed files** selects only files in the filtered list, excluding folders.
+- Downloads are blocked for system folders and executable or script extensions.
 - Batch downloads add a numeric suffix when a destination filename already exists. They continue after individual failures and display a failure list. Cancelling keeps completed downloads; failed or cancelled transfers do not overwrite destination files.
 - After downloading, click **Show in folder** to locate the saved files.
 
@@ -49,7 +50,7 @@ Browsing is limited to accessible shared storage under `/sdcard`; symbolic links
 - **“adb 不可用” (adb unavailable):** The selected adb executable did not run successfully. If bundled files are missing or cannot be copied, install adb from the [official Android Platform Tools download](https://developer.android.com/tools/releases/platform-tools), add it to `PATH`, restart uTools, and click **重新检测** (Check again). If bundled adb is present but fails at runtime, the plugin does not automatically switch to `PATH` adb; inspect the error details shown in the UI.
 - **WebCodecs unsupported:** Upgrade uTools and retry.
 - **Unexpected disconnect:** Check the USB cable or wireless adb connection, then click **重新连接** (Reconnect). If recording was active, the UI shows the retained temporary raw-stream path. That file contains protocol frame headers and is not directly playable as an MP4.
-- **Where is the recording?** Choose a destination when recording stops. Cancelling the save dialog produces no MP4 file. Device audio is not recorded.
+- **Where is the recording?** Choose an `.mp4` destination in the system save dialog when recording stops. Cancelling the dialog discards the export. Recordings contain video only.
 
 ## Development
 
