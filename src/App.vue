@@ -9,8 +9,8 @@ const route = ref(isMirrorWindow ? "screenMirror" : "");
 const cleanupMirrorWindow = () => window.services?.killAll?.();
 
 onMounted(() => {
+    window.addEventListener("beforeunload", cleanupMirrorWindow);
     if (isMirrorWindow) {
-        window.addEventListener("beforeunload", cleanupMirrorWindow);
         return;
     }
     if (!window.utools) {
@@ -21,7 +21,8 @@ onMounted(() => {
     window.utools.onPluginEnter((action) => {
         route.value = action.code;
     });
-    window.utools.onPluginOut(() => {
+    window.utools.onPluginOut((isKill) => {
+        if (!isKill) return;
         // 退出插件时终止 adb 子进程并断开投屏会话。
         if (window.services && window.services.killAll) {
             window.services.killAll();

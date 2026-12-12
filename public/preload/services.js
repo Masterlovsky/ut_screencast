@@ -497,6 +497,8 @@ var require_scrcpyServer = __commonJS({
       const args = [
         SCRCPY_VERSION2,
         "video_codec=h264",
+        // Request real-time encoding without frame reordering; retain frequent recovery points.
+        "video_codec_options=priority=0,latency=1,max-bframes=0,i-frame-interval=1",
         "audio=false",
         "tunnel_forward=true",
         "stay_awake=true",
@@ -725,6 +727,132 @@ var require_adbWireless = __commonJS({
   }
 });
 
+// src/preload/nativeMirror.cjs
+var require_nativeMirror = __commonJS({
+  "src/preload/nativeMirror.cjs"(exports2, module2) {
+    var fs2 = require("node:fs");
+    var os2 = require("node:os");
+    var path2 = require("node:path");
+    var NATIVE_MIRROR_RELEASE = "scrcpy-win64-v5.0.1";
+    var NATIVE_MIRROR_FILES = [
+      "scrcpy.exe",
+      "scrcpy-server",
+      "scrcpy.png",
+      "disconnected.png",
+      "LICENSE.txt",
+      "avcodec-63.dll",
+      "avformat-63.dll",
+      "avutil-61.dll",
+      "swresample-7.dll",
+      "SDL3.dll",
+      "libusb-1.0.dll"
+    ];
+    function nativeMirrorArgs(device, bufferMs = 0, bitrateMbps = 8) {
+      return [
+        `--serial=${device}`,
+        "--video-codec=h265",
+        "--video-codec-options=priority=0,latency=1,max-bframes=0,i-frame-interval=10",
+        "--hwdec=d3d11va",
+        "--max-size=1920",
+        "--max-fps=60",
+        `--video-bit-rate=${bitrateMbps === 6 ? 6e6 : 8e6}`,
+        `--video-buffer=${[16, 32].includes(bufferMs) ? bufferMs : 0}`,
+        "--no-audio",
+        "--no-clipboard-autosync",
+        "--window-title=\u5B89\u5353\u539F\u751F\u6295\u5C4F"
+      ];
+    }
+    function hasComponents(directory) {
+      return NATIVE_MIRROR_FILES.every((file) => fs2.existsSync(path2.join(directory, file)));
+    }
+    function extractComponents(source) {
+      const target = path2.join(os2.tmpdir(), "ut-screencast-" + NATIVE_MIRROR_RELEASE);
+      if (hasComponents(target))
+        return target;
+      const staging = fs2.mkdtempSync(target + "-");
+      try {
+        for (const file of NATIVE_MIRROR_FILES)
+          fs2.copyFileSync(path2.join(source, file), path2.join(staging, file));
+        fs2.renameSync(staging, target);
+      } catch (error) {
+        fs2.rmSync(staging, { recursive: true, force: true });
+        if (!hasComponents(target))
+          throw error;
+      }
+      return target;
+    }
+    function createNativeMirrorServices2({
+      preloadDir,
+      spawn: spawn2,
+      activeProcesses: activeProcesses2,
+      ensureAdbServerReady: ensureAdbServerReady2,
+      getAdbCommand: getAdbCommand2 = () => "adb.exe",
+      platform = process.platform
+    }) {
+      const source = path2.join(preloadDir, "..", "bin", "scrcpy-native", NATIVE_MIRROR_RELEASE);
+      const unpacked = source.replace(/\.asar(?=[\\/])/i, ".asar.unpacked");
+      const sessions = /* @__PURE__ */ new Map();
+      const available = () => platform === "win32" && (hasComponents(unpacked) || source !== unpacked && hasComponents(source));
+      return {
+        nativeMirrorAvailable: available,
+        nativeMirrorRunning: (device) => sessions.has(device),
+        async startNativeMirror(device, onLog, onEnded, bufferMs = 0, bitrateMbps = 8) {
+          const serial = typeof device === "string" ? device.trim() : "";
+          if (!serial || /\s/.test(serial))
+            return { code: 1, error: "\u8BF7\u9009\u62E9\u5DF2\u8FDE\u63A5\u7684 Android \u8BBE\u5907" };
+          if (!available())
+            return { code: 1, error: "\u5F53\u524D\u7248\u672C\u7F3A\u5C11 Windows \u539F\u751F\u6295\u5C4F\u7EC4\u4EF6" };
+          const adb = await ensureAdbServerReady2();
+          if (adb.code !== 0)
+            return { code: 1, error: adb.stderr?.trim() || "ADB \u542F\u52A8\u5931\u8D25" };
+          if (sessions.has(serial))
+            return { code: 1, error: "\u6B64\u8BBE\u5907\u7684\u539F\u751F\u6295\u5C4F\u5DF2\u6253\u5F00" };
+          const directory = hasComponents(unpacked) ? unpacked : extractComponents(source);
+          return new Promise((resolve) => {
+            const proc = spawn2(path2.join(directory, "scrcpy.exe"), nativeMirrorArgs(serial, bufferMs, bitrateMbps), {
+              cwd: directory,
+              // Reuse the device selector's bundled adb.
+              env: { ...process.env, ADB: getAdbCommand2(), SCRCPY_SERVER_PATH: path2.join(directory, "scrcpy-server") },
+              stdio: ["ignore", "pipe", "pipe"],
+              windowsHide: true
+            });
+            sessions.set(serial, proc);
+            activeProcesses2.add(proc);
+            const unregister = () => {
+              if (sessions.get(serial) === proc)
+                sessions.delete(serial);
+              activeProcesses2.delete(proc);
+            };
+            let running = false;
+            let stderr = "";
+            proc.stdout.setEncoding("utf8").on("data", (chunk) => onLog?.(chunk));
+            proc.stderr.setEncoding("utf8").on("data", (chunk) => {
+              stderr = (stderr + chunk).slice(-3e3);
+              onLog?.(chunk);
+            });
+            proc.once("spawn", () => {
+              running = true;
+              resolve({ code: 0 });
+            });
+            proc.once("error", (error) => {
+              unregister();
+              resolve({ code: 1, error: `\u542F\u52A8\u539F\u751F\u6295\u5C4F\u5931\u8D25\uFF1A${error.message}` });
+            });
+            proc.once("close", (code) => {
+              unregister();
+              if (running) {
+                const error = code === 2 ? "\u8BBE\u5907\u5DF2\u65AD\u5F00" : stderr.trim().split(/\r?\n/).at(-1);
+                onEnded?.({ code, error });
+              }
+            });
+          });
+        }
+      };
+    }
+    module2.exports = { NATIVE_MIRROR_RELEASE, NATIVE_MIRROR_FILES, createNativeMirrorServices: createNativeMirrorServices2, nativeMirrorArgs };
+  }
+});
+
 // src/preload/services.js
 var fs = require("node:fs");
 var { createAndroidFileDialogServices } = require_androidFiles();
@@ -759,6 +887,7 @@ var {
   validatePairingCode,
   validateQrPairingCredentials
 } = require_adbWireless();
+var { createNativeMirrorServices } = require_nativeMirror();
 var activeProcesses = /* @__PURE__ */ new Set();
 var showSaveDialog = window.utools?.showSaveDialog?.bind(window.utools);
 var showOpenDialog = window.utools?.showOpenDialog?.bind(window.utools);
@@ -1009,6 +1138,7 @@ async function runWirelessAction(action, args, timeoutMs) {
   return interpretAdbWirelessResult(action, result);
 }
 window.services = {
+  ...createNativeMirrorServices({ preloadDir: __dirname, spawn, activeProcesses, ensureAdbServerReady, getAdbCommand }),
   ...createAndroidFileDialogServices((args, signal) => spawnAdbAsync(
     args,
     { windowsHide: true, waitForCloseOnAbort: true },
@@ -1259,6 +1389,7 @@ window.services = {
           }
           try {
             control = await connectSocket();
+            control.setNoDelay(true);
             control.on("data", () => {
             });
           } catch (e) {

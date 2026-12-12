@@ -18,6 +18,8 @@ function buildServerArgs({ maxSize = 0, maxFps = 0, videoBitRate = 8000000, scid
     const args = [
         SCRCPY_VERSION,
         "video_codec=h264",
+        // Request real-time encoding without frame reordering; retain frequent recovery points.
+        "video_codec_options=priority=0,latency=1,max-bframes=0,i-frame-interval=1",
         "audio=false",
         "tunnel_forward=true",
         "stay_awake=true",

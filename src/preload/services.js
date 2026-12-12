@@ -33,6 +33,7 @@ const {
     validateQrPairingCredentials,
 } = require("./adbWireless.cjs");
 
+const { createNativeMirrorServices } = require("./nativeMirror.cjs");
 const activeProcesses = new Set();
 const showSaveDialog = window.utools?.showSaveDialog?.bind(window.utools);
 const showOpenDialog = window.utools?.showOpenDialog?.bind(window.utools);
@@ -321,6 +322,7 @@ async function runWirelessAction(action, args, timeoutMs) {
 
 // Expose Node.js capabilities to the renderer through the window object.
 window.services = {
+    ...createNativeMirrorServices({ preloadDir: __dirname, spawn, activeProcesses, ensureAdbServerReady, getAdbCommand }),
     ...createAndroidFileDialogServices((args, signal) => spawnAdbAsync(
         args, { windowsHide: true, waitForCloseOnAbort: true }, null, signal,
     ), dialogs),
@@ -539,6 +541,7 @@ window.services = {
                     }
                     try {
                         control = await connectSocket();
+                        control.setNoDelay(true);
                         // 控制通道 server→client 的 device message 一律丢弃
                         control.on("data", () => {});
                     } catch (e) {

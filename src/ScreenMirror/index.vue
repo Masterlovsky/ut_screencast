@@ -10,10 +10,11 @@ import WirelessConnection from "../components/WirelessConnection.vue";
 import AndroidFileBrowser from "../components/AndroidFileBrowser.vue";
 import "../styles/common.css";
 import { createVideoStreamParser } from "../utils/scrcpy/streamParser.js";
+import { createPointerMoves } from "./pointerMoves.js";
 import { createMirrorDecoder } from "./videoDecoder.js";
 import {
     encodeInjectTouchEvent, encodeScrollEvent,
-    encodeInjectKeycode, encodeSetClipboard, encodeSetDisplayPower,
+    encodeInjectKeycode, encodeSetClipboard, encodeSetDisplayPower, encodeResetVideo,
     wheelDeltaToScrollTicks,
     ACTION_DOWN, ACTION_UP, ACTION_MOVE, BUTTON_PRIMARY,
 } from "../utils/scrcpy/controlMessages.js";
@@ -33,9 +34,15 @@ const { status, statusText, output, onLog, reset, clearOutput } = useTaskRunner(
 const mirroring = ref(false);
 const applyingQuality = ref(false);
 const hasVideoFrame = ref(false);
+const frameRate = ref("");
 const awaitingQualityFrame = ref(false);
 const switchingQuality = computed(() => applyingQuality.value || awaitingQualityFrame.value);
 const mirrorViewActive = computed(() => mirroring.value || applyingQuality.value);
+const nativeStarting = ref(false);
+const helpDialog = ref<HTMLDialogElement | null>(null);
+const nativeBuffer = ref("auto");
+const nativeBitrate = ref("auto");
+const nativeMirrorAvailable = !props.standalone && !!window.services?.nativeMirrorAvailable?.();
 const sidebarCollapsed = ref(false);
 const sidebarTab = ref("controls");
 // 首次启动需推送 scrcpy-server（数秒窗口），期间禁止重复点击开始
@@ -62,8 +69,6 @@ const adbMissing = ref(false);
 const adbDetail = ref("");
 const canvasRef = ref<HTMLCanvasElement | null>(null);
 const sessionMeta = ref<{ width: number; height: number } | null>(null);
-// 当前按下的指针（pointerId → 最近一次设备坐标），会话结束时清空
-const activePointers = new Map();
 const webCodecsSupported = typeof VideoDecoder !== "undefined";
 let parser: { push: (b: Uint8Array) => void } | null = null;
 let decoder: ReturnType<typeof createMirrorDecoder> | null = null;
@@ -260,13 +265,46 @@ const onEnded = (reason: string) => {
     onLog(`[mirror] 会话结束: ${reason}\n`);
 };
 
+const startNativeMirror = async () => {
+    const device = selectedDevice.value;
+    if (!device || starting.value || nativeStarting.value)
+        return;
+    const viewer = viewerWindows.get(device);
+    if (viewer && !viewer.isDestroyed?.()) {
+        searchError.value = "请先关闭此设备的插件内投屏窗口";
+        return;
+    }
+    searchError.value = "";
+    nativeStarting.value = true;
+    try {
+        const wireless = isWirelessDevice({id: device});
+        const bufferMs = nativeBuffer.value === "auto" ? (wireless ? 16 : 0) : Number(nativeBuffer.value);
+        const bitrateMbps = nativeBitrate.value === "auto" ? (wireless ? 6 : 8) : Number(nativeBitrate.value);
+        onLog("[mirror] H.265 " + bufferMs + " ms, " + bitrateMbps + " Mbps\n");
+        const result = await window.services.startNativeMirror(device, onLog, ({code, error}) => {
+            if (code && selectedDevice.value === device)
+                searchError.value = error || "原生投屏退出，请查看运行日志";
+        }, bufferMs, bitrateMbps);
+        if (result.code !== 0)
+            searchError.value = result.error;
+    } catch (err: any) {
+        searchError.value = err?.message || String(err);
+    } finally {
+        nativeStarting.value = false;
+    }
+};
+
 const startMirror = async () => {
-    if (disposed || starting.value || mirroring.value) return;
+    if (disposed || starting.value || nativeStarting.value || mirroring.value) return;
     starting.value = true;
     let pendingParser: typeof parser = null;
     try {
         if (!props.standalone) {
             if (!selectedDevice.value) return;
+            if (window.services?.nativeMirrorRunning?.(selectedDevice.value)) {
+                searchError.value = "请先关闭此设备的原生投屏窗口";
+                return;
+            }
             openMirrorWindow();
             return;
         }
@@ -280,8 +318,16 @@ const startMirror = async () => {
         const maxSize = await maxSizeForScale(device, scale);
         const canvas = canvasRef.value;
         if (disposed || selectedDevice.value !== device || !canvas) return;
+        frameRate.value = "";
         const nextDecoder = createMirrorDecoder({
             canvas,
+            bufferMs: isWirelessDevice({ id: device }) ? 16 : 0,
+            onFrameRate: (received: number, drawn: number) => {
+                frameRate.value = `${t("接收")} ${received} · ${t("绘制")} ${drawn} fps`;
+            },
+            onKeyFrameNeeded: () => {
+                if (parser === nextParser) window.services.sendMirrorControl(encodeResetVideo());
+            },
             onSize: reportVideoSize,
             onFirstFrame: () => {
                 hasVideoFrame.value = true;
@@ -294,8 +340,10 @@ const startMirror = async () => {
             onSessionMeta: (m) => reportVideoSize({ width: m.width, height: m.height }),
             // Keep decode and mux errors from escaping into the socket data handler.
             onFrame: (f) => {
-                try { nextDecoder.push(f); feedRecorder(f); }
-                catch (e) { console.error("[mirror] frame pipeline error", e); }
+                try { nextDecoder.push(f); }
+                catch (e) { console.error("[mirror] preview frame error", e); }
+                try { feedRecorder(f); }
+                catch (e) { console.error("[mirror] recording frame error", e); }
             },
         });
         parser = pendingParser = nextParser;
@@ -343,11 +391,12 @@ const send = (u8) => {
     if (mirroring.value && !switchingQuality.value) window.services?.sendMirrorControl(u8);
 };
 
-// canvas 以 object-fit: contain 居中，先算出实际显示区，再映射回设备坐标并夹紧到画面内
+// The canvas uses object-fit: contain; find the displayed bounds, map to device coordinates, and clamp to the frame.
 const toDevicePoint = (e) => {
     const meta = sessionMeta.value;
     const canvas = canvasRef.value;
-    if (!meta || !canvas) return null;
+    if (!meta || !canvas)
+        return null;
     const rect = canvas.getBoundingClientRect();
     const scale = Math.min(rect.width / meta.width, rect.height / meta.height);
     const displayW = meta.width * scale;
@@ -357,8 +406,8 @@ const toDevicePoint = (e) => {
     const x = Math.round((e.clientX - rect.left - offX) / scale);
     const y = Math.round((e.clientY - rect.top - offY) / scale);
     return {
-        x: Math.min(meta.width - 1, Math.max(0, x)),
-        y: Math.min(meta.height - 1, Math.max(0, y)),
+        x : Math.min(meta.width - 1, Math.max(0, x)),
+        y : Math.min(meta.height - 1, Math.max(0, y)),
     };
 };
 
@@ -367,42 +416,67 @@ const onPointerDown = (e) => {
     e.preventDefault();
     e.target.setPointerCapture(e.pointerId);
     const point = toDevicePoint(e);
-    if (!point) return;
+    if (!point)
+        return;
     const { x, y } = point;
-    activePointers.set(e.pointerId, { x, y });
+    activePointers.begin(e.pointerId, point);
+    decoder?.notifyInput();
     send(encodeInjectTouchEvent({
-        action: ACTION_DOWN, pointerId: e.pointerId, x, y,
-        screenWidth: sessionMeta.value.width, screenHeight: sessionMeta.value.height,
-        pressure: 1, actionButton: BUTTON_PRIMARY, buttons: BUTTON_PRIMARY,
+        action : ACTION_DOWN,
+        pointerId : e.pointerId,
+        x,
+        y,
+        screenWidth : sessionMeta.value.width,
+        screenHeight : sessionMeta.value.height,
+        pressure : 1,
+        actionButton : BUTTON_PRIMARY,
+        buttons : BUTTON_PRIMARY,
     }));
 };
 
-const onPointerMove = (e) => {
-    if (!activePointers.has(e.pointerId) || !sessionMeta.value) return;
-    e.preventDefault();
+const activePointers = createPointerMoves((pointerId: number, {x, y}: {x: number; y: number}) => {
+    if (!sessionMeta.value)
+        return;
+    decoder?.notifyInput();
+    send(encodeInjectTouchEvent({
+        action : ACTION_MOVE,
+        pointerId,
+        x,
+        y,
+        screenWidth : sessionMeta.value.width,
+        screenHeight : sessionMeta.value.height,
+        pressure : 1,
+        buttons : BUTTON_PRIMARY,
+    }));
+});
+
+const onPointerMove = (e: PointerEvent) => {
+    if (!activePointers.accepts(e.pointerId, e.type === "pointerrawupdate"))
+        return;
     const point = toDevicePoint(e);
-    if (!point) return;
-    const { x, y } = point;
-    activePointers.set(e.pointerId, { x, y });
-    send(encodeInjectTouchEvent({
-        action: ACTION_MOVE, pointerId: e.pointerId, x, y,
-        screenWidth: sessionMeta.value.width, screenHeight: sessionMeta.value.height,
-        pressure: 1, buttons: BUTTON_PRIMARY,
-    }));
+    if (point)
+        activePointers.move(e.pointerId, point);
 };
 
-// pointercancel 也走同一清理路径，避免残留 activePointers 条目
+// Use the same cleanup path for pointercancel to avoid stale activePointers entries.
 const onPointerUp = (e) => {
-    if (!activePointers.has(e.pointerId) || !sessionMeta.value) return;
+    if (!activePointers.end(e.pointerId) || !sessionMeta.value)
+        return;
     e.preventDefault();
     const point = toDevicePoint(e);
-    if (!point) return;
+    if (!point)
+        return;
     const { x, y } = point;
-    activePointers.delete(e.pointerId);
+    decoder?.notifyInput();
     send(encodeInjectTouchEvent({
-        action: ACTION_UP, pointerId: e.pointerId, x, y,
-        screenWidth: sessionMeta.value.width, screenHeight: sessionMeta.value.height,
-        pressure: 0, buttons: 0,
+        action : ACTION_UP,
+        pointerId : e.pointerId,
+        x,
+        y,
+        screenWidth : sessionMeta.value.width,
+        screenHeight : sessionMeta.value.height,
+        pressure : 0,
+        buttons : 0,
     }));
 };
 
@@ -416,6 +490,7 @@ const onWheel = (e) => {
     // Chromium 横向触控板增量与 Android HSCROLL 的直觉方向一致，无需使用纵轴的反向映射。
     const hScroll = -wheelDeltaToScrollTicks(e.deltaX, e.deltaMode);
     const vScroll = wheelDeltaToScrollTicks(e.deltaY, e.deltaMode);
+    decoder?.notifyInput();
     send(encodeScrollEvent({
         x, y, screenWidth: sessionMeta.value.width, screenHeight: sessionMeta.value.height,
         hScroll, vScroll,
@@ -475,7 +550,7 @@ const toggleScreenPower = () => {
 };
 
 const qualityPresets = {
-    quality: { label: "质量", settings: { scale: 0.75, maxFps: 60, videoBitRate: 3000000 } },
+    quality: { label: "质量", settings: { scale: 0.75, maxFps: 30, videoBitRate: 3000000 } },
     original: { label: "原画", settings: { scale: 1, maxFps: 30, videoBitRate: 4000000 } },
     smooth: { label: "流畅", settings: { scale: 0.5, maxFps: 60, videoBitRate: 2000000 } },
 };
@@ -485,7 +560,8 @@ const qualityControlsDisabled = computed(() => switchingQuality.value || isRecor
 let nativeSize: { device: string; longEdge: number } | null = null;
 
 const maxSizeForScale = async (device: string, scale: number) => {
-    if (scale >= 1) return 0;
+    if (scale > 1) return scale;
+    if (scale === 1) return 0;
     if (nativeSize?.device !== device) {
         const size = await window.services.getDeviceScreenSize?.(device)?.catch(() => null);
         if (size?.code === 0 && size.width > 0 && size.height > 0) {
@@ -531,6 +607,7 @@ onMounted(async () => {
 });
 onBeforeUnmount(() => {
     disposed = true;
+    activePointers.clear();
     removeWindowSizeListener?.();
     removeWindowSizeListener = null;
     if (props.standalone) stopMirror();
@@ -540,15 +617,53 @@ onBeforeUnmount(() => {
 <template>
     <div class="container" :class="{ 'is-mirroring': mirrorViewActive, 'is-compact': mirrorViewActive && sidebarCollapsed }">
         <Statusbar v-if="!props.standalone || !mirrorViewActive" logo="sublogos/screencast-logo-v2.png" eyebrow="Android Tools" :title="t('安卓投屏')"
-            :description="t('在插件窗口内查看并操控 Android 设备')"
-            :status="badgeStatus" :statusText="badgeStatusText" />
+            :status="badgeStatus" :statusText="badgeStatusText">
+            <template #status-extra>
+                <button type="button" class="mirror-help" aria-haspopup="dialog"
+                    :aria-label="t('投屏设置与说明')" @click="helpDialog?.showModal()">!</button>
+            </template>
+        </Statusbar>
+        <dialog ref="helpDialog" class="mirror-dialog" aria-labelledby="mirror-help-title"
+            @click.self="helpDialog?.close()">
+            <section class="mirror-dialog-body">
+                <header>
+                    <h2 id="mirror-help-title">{{ t('投屏设置与说明') }}</h2>
+                    <button type="button" class="mirror-close" :aria-label="t('关闭')"
+                        @click="helpDialog?.close()">×</button>
+                </header>
+                <template v-if="nativeMirrorAvailable">
+                    <div class="config-row">
+                        <label class="field-label" for="native-buffer">{{ t('原生投屏缓冲') }}</label>
+                        <select id="native-buffer" v-model="nativeBuffer" class="text-input" :disabled="nativeStarting">
+                            <option value="auto">{{ t('自动') }} ({{ t('无线') }} 16 ms / {{ t('有线') }} 0 ms)</option>
+                            <option v-for="ms in [0, 16, 32]" :key="ms" :value="ms">{{ ms }} ms</option>
+                        </select>
+                    </div>
+                    <div class="config-row">
+                        <label class="field-label" for="native-bitrate">{{ t('原生投屏码率') }}</label>
+                        <select id="native-bitrate" v-model="nativeBitrate" class="text-input" :disabled="nativeStarting">
+                            <option value="auto">{{ t('自动') }} ({{ t('无线') }} 6 Mbps / {{ t('有线') }} 8 Mbps)</option>
+                            <option v-for="rate in [6, 8]" :key="rate" :value="rate">{{ rate }} Mbps</option>
+                        </select>
+                    </div>
+                </template>
+                <ul>
+                    <li v-if="!devices.length && !adbMissing">{{ t('未发现设备，请确认 adb 连接后刷新') }}</li>
+                    <li v-else-if="wiredDevices.length">{{ t('已发现有线设备，优先使用稳定的 USB 连接。') }}</li>
+                    <li v-else-if="!props.standalone && !adbMissing">{{ t('暂未发现有线设备，可使用无线连接。') }}</li>
+                    <li v-if="!props.standalone">{{ t('无线连接支持扫码配对或手动连接，可添加多台设备。') }}</li>
+                    <li v-if="!props.standalone">{{ t('依次选择手机并启动投屏，每台设备会打开独立窗口。') }}</li>
+                    <li>{{ t('macOS/Linux 需自行安装 Platform Tools，并确保 adb 在 PATH 中。') }}</li>
+                </ul>
+            </section>
+        </dialog>
         <div class="content">
             <div v-show="!mirrorViewActive" class="config-section">
                 <div class="config-row">
                     <label class="field-label" for="mirror-device">{{ t('有线设备优先') }}</label>
                     <AppSelect id="mirror-device" v-model="selectedDevice" class="device-select"
-                        :options="deviceOptions" :disabled="mirroring || isSearching || !devices.length" />
-                    <button class="btn btn-small" type="button" :disabled="isSearching || mirroring"
+                        :options="deviceOptions" :disabled="mirrorViewActive || isSearching || !devices.length" />
+                    <button class="btn btn-small" type="button" :disabled="isSearching || mirrorViewActive"
                         @click="searchDevices">{{ t(isSearching ? '搜索中...' : '刷新设备') }}</button>
                 </div>
                 <div v-if="adbMissing" class="adb-guide">
@@ -567,22 +682,13 @@ onBeforeUnmount(() => {
                         t(isSearching ? '检测中...' : '重新检测') }}</button>
                 </div>
                 <p v-else-if="searchError" class="error-text">{{ localizeError(searchError) }}</p>
-                <p v-else-if="devices.length === 0" class="hint">{{ t('未发现设备，请确认 adb 连接后刷新') }}</p>
-                <p v-else-if="wiredDevices.length" class="hint">{{ t('已发现有线设备，优先使用稳定的 USB 连接。') }}</p>
-                <p v-else-if="!props.standalone" class="hint">{{ t('暂未发现有线设备，可使用下方无线连接。') }}</p>
-                <p v-if="!props.standalone && devices.length" class="hint">{{ t('可依次选择不同手机并点击“开始投屏”，每台设备会打开独立窗口。') }}</p>
-                <p v-if="!props.standalone && !adbMissing" class="hint">{{ t('macOS/Linux 需自行安装 Platform Tools，并确保 adb 在 PATH 中。') }}</p>
+
 
                 <section v-if="!props.standalone" class="wireless-fallback" :class="{ expanded: wirelessExpanded }">
                     <button class="wireless-fallback-toggle" type="button"
                         :aria-expanded="wirelessExpanded" aria-controls="wireless-fallback-panel"
                         @click="wirelessExpanded = !wirelessExpanded">
-                        <span>
-                            <strong>{{ t('无线连接') }}</strong>
-                            <small>{{ wirelessDevices.length
-                                ? `${t('已连接无线设备')} · ${wirelessDevices.length} · ${t('可继续添加')}`
-                                : t('扫码配对或手动连接，可添加多台设备') }}</small>
-                        </span>
+                        <strong>{{ t('无线连接') }}<template v-if="wirelessDevices.length"> · {{ wirelessDevices.length }}</template></strong>
                         <span class="wireless-fallback-chevron" aria-hidden="true"></span>
                     </button>
                     <div v-if="wirelessExpanded" id="wireless-fallback-panel" class="wireless-fallback-panel">
@@ -594,7 +700,7 @@ onBeforeUnmount(() => {
                 :class="{ 'sidebar-collapsed': sidebarCollapsed }">
                 <div class="mirror-stage">
                     <canvas ref="canvasRef" class="mirror-canvas" tabindex="0"
-                        @pointerdown="onPointerDown" @pointermove="onPointerMove"
+                        @pointerdown="onPointerDown" @pointerrawupdate="onPointerMove" @pointermove="onPointerMove"
                         @pointerup="onPointerUp" @pointercancel="onPointerUp" @wheel="onWheel"
                         @keydown="onKeydown" @keyup="onKeyup"></canvas>
                     <p v-if="!hasVideoFrame" class="hint mirror-placeholder" role="status">{{
@@ -617,7 +723,7 @@ onBeforeUnmount(() => {
                     :class="{ 'files-sidebar': sidebarTab === 'files' }" :aria-label="t('投屏控制栏')">
                     <div class="mirror-sidebar-head">
                         <div>
-                            <span class="sidebar-eyebrow" role="status">{{ badgeStatusText }}</span>
+                            <span class="sidebar-eyebrow">{{ switchingQuality ? badgeStatusText : frameRate || badgeStatusText }}</span>
                             <strong>{{ t(sidebarTab === 'files' ? '手机文件' : '投屏控制') }}</strong>
                         </div>
                         <span class="live-dot" :title="t('投屏中')"></span>
@@ -645,6 +751,8 @@ onBeforeUnmount(() => {
                                 <option :value="0.8">80%</option>
                                 <option :value="0.75">75%</option>
                                 <option :value="0.5">50%</option>
+                                <option :value="720">720p</option>
+                                <option :value="1080">1080p</option>
                             </select>
                         </label>
                         <label class="sidebar-field"><span>{{ t('帧率') }}</span>
@@ -662,6 +770,7 @@ onBeforeUnmount(() => {
                                 <option :value="3000000">3 Mbps</option>
                                 <option :value="4000000">4 Mbps</option>
                                 <option :value="8000000">8 Mbps</option>
+                                <option :value="16000000">16 Mbps</option>
                             </select>
                         </label>
                     </section>
@@ -710,10 +819,14 @@ onBeforeUnmount(() => {
                 </button>
             </div>
             <div v-if="!mirrorViewActive" class="actions">
-                <span v-if="lastEndReason && !mirroring" class="error-text disconnect-reason">{{ t('已断开') }}: {{ localizeError(lastEndReason) }}</span>
-                <button class="btn btn-primary" type="button"
-                    :disabled="!selectedDevice || starting || mirroring" @click="startMirror">{{
-                        t(starting ? '启动中...' : (lastEndReason ? '重新连接' : '开始投屏'))
+                <span v-if="lastEndReason && !mirrorViewActive" class="error-text disconnect-reason">{{ t('已断开') }}: {{ localizeError(lastEndReason) }}</span>
+                <button v-if="nativeMirrorAvailable" class="btn btn-primary" type="button"
+                    :disabled="!selectedDevice || starting || nativeStarting" @click="startNativeMirror">{{
+                        nativeStarting ? t('启动中...') : t('原生投屏（H.265）')
+                    }}</button>
+                <button class="btn" :class="{ 'btn-primary': !nativeMirrorAvailable }" type="button"
+                    :disabled="!selectedDevice || starting || nativeStarting" @click="startMirror">{{
+                        t(starting ? '启动中...' : lastEndReason ? '重新连接' : nativeMirrorAvailable ? '插件内投屏' : '开始投屏')
                     }}</button>
             </div>
             <LogPanel v-if="!props.standalone || !mirrorViewActive" :content="output" :status="badgeStatus" @clear="clearOutput" />
@@ -751,6 +864,56 @@ onBeforeUnmount(() => {
 
 .is-mirroring.is-compact .content {
     padding: 0;
+}
+
+.mirror-help,
+.mirror-close {
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    border: 1px solid var(--border-strong);
+    border-radius: 50%;
+    background: var(--surface-card);
+    color: var(--text-secondary);
+    font-size: 15px;
+    font-weight: 700;
+}
+.mirror-close { font-size: 20px; border: none; font-weight: 400; }
+.mirror-help:hover, .mirror-close:hover {
+    background: var(--color-primary-soft);
+    border-color: var(--color-primary);
+    color: var(--color-primary);
+}
+.mirror-dialog {
+    width: min(500px, calc(100% - 32px));
+    max-height: 88vh;
+    padding: 0;
+    border: 1px solid var(--border-default);
+    border-radius: 14px;
+    color: var(--text-primary);
+    background: var(--surface-card);
+    box-shadow: var(--shadow-float);
+}
+.mirror-dialog::backdrop { background: rgba(12, 22, 38, .48); }
+.mirror-dialog-body { display: grid; gap: 14px; padding: 20px; }
+.mirror-dialog header { display: flex; align-items: center; justify-content: space-between; }
+.mirror-dialog h2 { margin: 0; font-size: 17px; }
+.mirror-dialog .config-row { display: grid; grid-template-columns: 110px minmax(0, 1fr); }
+.mirror-dialog select { width: 100%; font-size: 13px; }
+.mirror-dialog ul {
+    margin: 0;
+    padding: 12px 14px 12px 30px;
+    border-radius: var(--radius-control);
+    background: var(--surface-muted);
+    color: var(--text-secondary);
+    font-size: 13px;
+    line-height: 1.65;
+}
+.mirror-dialog li + li { margin-top: 6px; }
+@media (max-width: 490px) {
+    .mirror-dialog .config-row { grid-template-columns: minmax(0, 1fr); gap: 6px; }
 }
 
 .config-section {
@@ -793,19 +956,8 @@ onBeforeUnmount(() => {
     background: var(--surface-muted);
 }
 
-.wireless-fallback-toggle > span:first-child {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-}
-
 .wireless-fallback-toggle strong {
     font-size: 14px;
-}
-
-.wireless-fallback-toggle small {
-    color: var(--text-tertiary);
-    font-size: 12px;
 }
 
 .wireless-fallback-chevron {

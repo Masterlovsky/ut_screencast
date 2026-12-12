@@ -13,6 +13,7 @@ test("buildServerArgs 默认参数", () => {
     assert.equal(args[0], SCRCPY_VERSION);
     assert.equal(SCRCPY_VERSION, "4.1");
     assert.ok(args.includes("video_codec=h264"));
+    assert.ok(args.includes("video_codec_options=priority=0,latency=1,max-bframes=0,i-frame-interval=1"));
     assert.ok(args.includes("audio=false"));
     assert.ok(args.includes("tunnel_forward=true"));
     assert.ok(args.includes("stay_awake=true"));

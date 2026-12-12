@@ -14,7 +14,8 @@ The interface supports Simplified Chinese and English. It uses the first preferr
 - Turn off the device display while mirroring and controlling it. Stopping the session attempts to turn the display back on.
 - Record silent MP4 video and choose where to save it when recording stops.
 - Browse shared phone storage in the mirror sidebar, filter files, preview images and text, and download individual or selected files. Optional image thumbnails are available.
-- Choose Quality (default), Original, or Smooth. Set resolution to 100%, 80%, 75%, or 50% of the device display, or adjust frame rate and bitrate. Manual adjustments are shown as Custom. The previous frame stays visible until the new stream draws a frame. Quality controls are disabled during recording.
+- In-plugin mirroring supports Quality (default, 75%, 30 fps, 3 Mbps), Original, Smooth and custom presets. The last frame stays visible during quality changes. The sidebar shows received and drawn frame rates. Wireless buffering drops from up to 16 ms to 8 ms during mouse input.
+- Native mirroring on Windows x64 requires H.265 encoding on the phone and D3D11 hardware decoding on the PC. It supports up to 1920 pixels on the long edge at 60 fps. Wireless defaults to 6 Mbps and 16 ms, USB to 8 Mbps and 0 ms. Use in-plugin mirroring for recording and file browsing.
 - Discover Android 11+ wireless debugging devices on the same LAN through mDNS, pair with a QR code or six-digit PIN, connect manually with `IP:port`, and automatically reconnect saved devices.
 
 ## Requirements
@@ -29,7 +30,7 @@ The interface supports Simplified Chinese and English. It uses the first preferr
 2. Wired devices appear first and are selected by default. **Wireless connection** starts collapsed when a wired device is available; expand it manually if needed. It expands automatically when no wired device is found. Refreshing preserves your expanded or collapsed choice while wired-device availability stays the same. The first time you use LAN mirroring, scan the QR code from the phone's wireless debugging page, or switch to PIN pairing and enter the pairing address and 6-digit code.
 3. After the first successful pairing, the wireless panel enables automatic discovery and manual `IP:port` connections. Opening the panel attempts to reconnect saved addresses. Wireless discovery, QR pairing, and automatic reconnection do not start while the panel is collapsed.
    Click **Add wireless device** to pair more phones by QR code or PIN while connected devices keep mirroring. You can also add wireless devices while a wired device is connected.
-4. Select a device and click **开始投屏** (Start mirroring). The mirror opens in a separate window; return to the plugin window to open another device.
+4. Select a device and click **In-plugin mirror** or **Start mirroring**. The mirror opens in a separate window; return to the plugin window to open another device.
 5. Use the mirror and its sidebar controls. Click **开始录制** (Start recording), then click the recording button again or stop mirroring to open the MP4 save dialog.
 6. Switch the sidebar to **Files** to browse phone files. Switch back to **Controls** for quality settings, shortcuts, and recording.
 
@@ -71,3 +72,5 @@ This project is open-sourced under the [Apache License 2.0](LICENSE).
 ## Third-party components and licenses
 
 The bundled scrcpy 4.1 server is covered by [`public/scrcpy/LICENSE-scrcpy`](public/scrcpy/LICENSE-scrcpy) (Apache License 2.0). Licensing information for the bundled Windows adb binaries is in [`public/adb/LICENSE-adb.txt`](public/adb/LICENSE-adb.txt).
+
+Windows x64 development and production builds download and verify scrcpy 5.0.1. For offline builds, place the official archive at `release/scrcpy-win64-v5.0.1.zip`.

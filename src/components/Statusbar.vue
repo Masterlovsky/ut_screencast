@@ -40,7 +40,6 @@ defineProps<{
                 </span>
                 <span>{{ statusText }}</span>
             </div>
-            <!-- 状态徽章下方的可选扩展区，如帮助入口 -->
             <slot name="status-extra"></slot>
         </div>
     </header>
@@ -49,7 +48,8 @@ defineProps<{
 <style scoped>
 .page-header {
     display: flex;
-    align-items: flex-start;
+    align-items: center;
+    flex-wrap: wrap;
     justify-content: space-between;
     gap: 18px;
     width: min(100%, 1080px);
@@ -108,8 +108,7 @@ p {
 .status-side {
     display: flex;
     flex-shrink: 0;
-    flex-direction: column;
-    align-items: flex-end;
+    align-items: center;
     gap: 8px;
 }
 
