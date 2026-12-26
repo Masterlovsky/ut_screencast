@@ -339,7 +339,15 @@ const startMirror = async () => {
             },
         });
         decoder = nextDecoder;
+        let protocolError = "";
         const nextParser = createVideoStreamParser({
+            onError: (error) => {
+                protocolError = error.message;
+                if (parser === nextParser && mirroring.value) {
+                    onEnded(protocolError);
+                    void window.services.stopScreenMirror();
+                }
+            },
             onSessionMeta: (m) => reportVideoSize({ width: m.width, height: m.height }),
             // Keep decode and mux errors from escaping into the socket data handler.
             onFrame: (f) => {
@@ -360,6 +368,11 @@ const startMirror = async () => {
         if (disposed || parser !== nextParser) return;
         if (result.code !== 0) {
             searchError.value = result.error || "启动投屏失败";
+            return;
+        }
+        if (protocolError) {
+            searchError.value = protocolError;
+            await window.services.stopScreenMirror();
             return;
         }
         mirroring.value = true;
