@@ -123,3 +123,64 @@ test("splitAnnexBNalus 拆分两种起始码", () => {
     assert.deepEqual([...nalus[1]], [0x68]);
     assert.deepEqual([...nalus[2]], [0x65, 0x88, 0x99]);
 });
+
+test("同一带偏移的块中解出握手、零长度帧、多帧和旋转", () => {
+    const { events, parser } = collect();
+    const bytes = concat(Uint8Array.of(99, 0), deviceName("test"), new Uint8Array(4),
+        sessionMeta(1080, 1920), ...frame(0, new Uint8Array(0), false, true),
+        ...frame(1234, Uint8Array.of(9, 8, 7), true), sessionMeta(1920, 1080, true),
+        ...frame(2345, Uint8Array.of(6, 5)), Uint8Array.of(99));
+    parser.push(bytes.subarray(1, -1));
+    parser.push(new Uint8Array(0));
+    assert.deepEqual(events[3], ["frame", { pts: 0, keyFrame: false, config: true, data: new Uint8Array(0) }]);
+    assert.deepEqual(events[4], ["frame", { pts: 1234, keyFrame: true, config: false, data: Uint8Array.of(9, 8, 7) }]);
+    assert.deepEqual(events[5], ["meta", { width: 1920, height: 1080, clientResize: true }]);
+    assert.deepEqual(events[6], ["frame", { pts: 2345, keyFrame: false, config: false, data: Uint8Array.of(6, 5) }]);
+    assert.equal(events.length, 7);
+});
+
+test("大帧分片只在凑齐后复制一次，后续帧不改变已经返回的数据", (t) => {
+    const S = 1024 * 1024;
+    const data = Uint8Array.from({ length: S }, (_, i) => i % 251);
+    const { events, parser } = collect();
+    parser.push(concat(Uint8Array.of(0), deviceName("d"), new Uint8Array(4), sessionMeta(1080, 1920)));
+    parser.push(concat(...frame(1, data, true).slice(0, 2)));
+    const set = t.mock.method(Uint8Array.prototype, "set");
+    for (let offset = 0; offset < S; offset += 65536) {
+        parser.push(data.subarray(offset, offset + 65536));
+        if (offset + 65536 < S) assert.equal(events.length, 3);
+    }
+    const copied = set.mock.calls.reduce((n, call) => n + call.arguments[0].length, 0);
+    assert.equal(copied, S);
+    parser.push(concat(...frame(2, Uint8Array.of(8, 9))));
+    assert.equal(events.length, 5);
+    assert.equal(events[3][1].pts, 1);
+    assert.deepEqual(events[3][1].data, data);
+    assert.deepEqual(events[4][1].data, Uint8Array.of(8, 9));
+});
+
+test("任意切分与一次性输入的多帧输出一致", () => {
+    const stream = concat(Uint8Array.of(0), deviceName("跨块"), new Uint8Array(4), sessionMeta(1080, 1920),
+        ...frame(1, Uint8Array.of(1, 2, 3), false, true), ...frame(2, new Uint8Array(97).fill(7), true),
+        sessionMeta(1920, 1080, true), ...frame(5000000001, new Uint8Array(250).fill(3)));
+    const expected = collect();
+    expected.parser.push(stream);
+    for (let chunkSize = 1; chunkSize <= stream.length; chunkSize++) {
+        const { events, parser } = collect();
+        for (let start = 0; start < stream.length; start += chunkSize)
+            parser.push(stream.subarray(start, start + chunkSize));
+        assert.deepEqual(events, expected.events);
+    }
+});
+
+test("无效的帧大小只报告一次错误，且不继续解释本会话后续字节", () => {
+    const errors = [];
+    const parser = createVideoStreamParser({ onError: (err) => errors.push(err), onFrame: () => assert.fail("Unexpected frame") });
+    parser.push(concat(Uint8Array.of(0), deviceName("d"), new Uint8Array(4), sessionMeta(10, 20)));
+    const invalid = new Uint8Array(12);
+    new DataView(invalid.buffer).setInt32(8, -1);
+    parser.push(invalid);
+    parser.push(concat(...frame(1, Uint8Array.of(2))));
+    assert.equal(errors.length, 1);
+    assert.ok(errors[0] instanceof RangeError);
+});

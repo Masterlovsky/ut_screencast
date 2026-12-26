@@ -51,6 +51,13 @@ export function createPointerMoves(sendMove)
             pointers.delete(id);
             return true;
         },
+        cancel(id) {
+            const pointer = pointers.get(id);
+            if (!pointer)
+                return;
+            clearTimeout(pointer.timer);
+            pointers.delete(id);
+        },
         clear() {
             for (const pointer of pointers.values())
                 clearTimeout(pointer.timer);

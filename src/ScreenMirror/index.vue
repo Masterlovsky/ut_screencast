@@ -10,13 +10,13 @@ import WirelessConnection from "../components/WirelessConnection.vue";
 import AndroidFileBrowser from "../components/AndroidFileBrowser.vue";
 import "../styles/common.css";
 import { createVideoStreamParser } from "../utils/scrcpy/streamParser.js";
-import { createPointerMoves } from "./pointerMoves.js";
+import { createMirrorTouchInput, mapVideoPoint } from "./touchInput.js";
 import { createMirrorDecoder } from "./videoDecoder.js";
 import {
     encodeInjectTouchEvent, encodeScrollEvent,
     encodeInjectKeycode, encodeSetClipboard, encodeSetDisplayPower, encodeResetVideo,
     wheelDeltaToScrollTicks,
-    ACTION_DOWN, ACTION_UP, ACTION_MOVE, BUTTON_PRIMARY,
+    ACTION_DOWN, ACTION_UP,
 } from "../utils/scrcpy/controlMessages.js";
 import { mapKeyboardEvent, mapKeyToShortcut } from "../utils/scrcpy/keycodes.js";
 import { t, localizeError } from "../i18n.js";
@@ -149,6 +149,9 @@ const reportWindowSize = (size: { width: number; height: number }) => {
 };
 
 const reportVideoSize = (size: { width: number; height: number }) => {
+    const previous = sessionMeta.value;
+    if (previous && (previous.width !== size.width || previous.height !== size.height))
+        activePointers.cancelAll();
     sessionMeta.value = size;
     if (!switchingQuality.value) reportWindowSize(size);
 };
@@ -336,7 +339,15 @@ const startMirror = async () => {
             },
         });
         decoder = nextDecoder;
+        let protocolError = "";
         const nextParser = createVideoStreamParser({
+            onError: (error) => {
+                protocolError = error.message;
+                if (parser === nextParser && mirroring.value) {
+                    onEnded(protocolError);
+                    void window.services.stopScreenMirror();
+                }
+            },
             onSessionMeta: (m) => reportVideoSize({ width: m.width, height: m.height }),
             // Keep decode and mux errors from escaping into the socket data handler.
             onFrame: (f) => {
@@ -359,6 +370,11 @@ const startMirror = async () => {
             searchError.value = result.error || "启动投屏失败";
             return;
         }
+        if (protocolError) {
+            searchError.value = protocolError;
+            await window.services.stopScreenMirror();
+            return;
+        }
         mirroring.value = true;
         screenOff.value = false;
         lastEndReason.value = "";
@@ -374,8 +390,10 @@ const startMirror = async () => {
 };
 
 const stopMirror = async ({ preserveFrame = false } = {}) => {
+    activePointers.cancelAll();
     if (isRecording.value) await toggleRecording();
     if (isRecording.value) recordingInterrupted();
+    activePointers.cancelAll();
     mirroring.value = false;
     activePointers.clear();
     // Drop buffered packets before the preload finishes stopping the session.
@@ -391,100 +409,40 @@ const send = (u8) => {
     if (mirroring.value && !switchingQuality.value) window.services?.sendMirrorControl(u8);
 };
 
-// The canvas uses object-fit: contain; find the displayed bounds, map to device coordinates, and clamp to the frame.
-const toDevicePoint = (e) => {
+const getInputFrameSize = () => {
     const meta = sessionMeta.value;
     const canvas = canvasRef.value;
-    if (!meta || !canvas)
+    // Do not click a retained quality-switch frame or the previous orientation.
+    if (disposed || !mirroring.value || switchingQuality.value || !hasVideoFrame.value || !meta || !canvas ||
+        canvas.width !== meta.width || canvas.height !== meta.height)
         return null;
-    const rect = canvas.getBoundingClientRect();
-    const scale = Math.min(rect.width / meta.width, rect.height / meta.height);
-    const displayW = meta.width * scale;
-    const displayH = meta.height * scale;
-    const offX = (rect.width - displayW) / 2;
-    const offY = (rect.height - displayH) / 2;
-    const x = Math.round((e.clientX - rect.left - offX) / scale);
-    const y = Math.round((e.clientY - rect.top - offY) / scale);
-    return {
-        x : Math.min(meta.width - 1, Math.max(0, x)),
-        y : Math.min(meta.height - 1, Math.max(0, y)),
-    };
+    return meta;
 };
 
-const onPointerDown = (e) => {
-    if (!mirroring.value || !sessionMeta.value || switchingQuality.value) return;
-    e.preventDefault();
-    e.target.setPointerCapture(e.pointerId);
-    const point = toDevicePoint(e);
-    if (!point)
-        return;
-    const { x, y } = point;
-    activePointers.begin(e.pointerId, point);
-    decoder?.notifyInput();
-    send(encodeInjectTouchEvent({
-        action : ACTION_DOWN,
-        pointerId : e.pointerId,
-        x,
-        y,
-        screenWidth : sessionMeta.value.width,
-        screenHeight : sessionMeta.value.height,
-        pressure : 1,
-        actionButton : BUTTON_PRIMARY,
-        buttons : BUTTON_PRIMARY,
-    }));
+const getPointerSurface = () => {
+    const meta = getInputFrameSize();
+    return meta && { ...meta, rect: canvasRef.value!.getBoundingClientRect() };
 };
 
-const activePointers = createPointerMoves((pointerId: number, {x, y}: {x: number; y: number}) => {
-    if (!sessionMeta.value)
-        return;
-    decoder?.notifyInput();
-    send(encodeInjectTouchEvent({
-        action : ACTION_MOVE,
-        pointerId,
-        x,
-        y,
-        screenWidth : sessionMeta.value.width,
-        screenHeight : sessionMeta.value.height,
-        pressure : 1,
-        buttons : BUTTON_PRIMARY,
-    }));
+const activePointers = createMirrorTouchInput({
+    getSurface: getPointerSurface,
+    getSize: getInputFrameSize,
+    sendTouch: (touch, cleanup) => {
+        if (!mirroring.value) return;
+        decoder?.notifyInput();
+        const bytes = encodeInjectTouchEvent(touch);
+        if (cleanup)
+            window.services?.sendMirrorControl(bytes);
+        else
+            send(bytes);
+    },
 });
 
-const onPointerMove = (e: PointerEvent) => {
-    if (!activePointers.accepts(e.pointerId, e.type === "pointerrawupdate"))
-        return;
-    const point = toDevicePoint(e);
-    if (point)
-        activePointers.move(e.pointerId, point);
-};
-
-// Use the same cleanup path for pointercancel to avoid stale activePointers entries.
-const onPointerUp = (e) => {
-    if (!activePointers.end(e.pointerId) || !sessionMeta.value)
-        return;
-    e.preventDefault();
-    const point = toDevicePoint(e);
-    if (!point)
-        return;
-    const { x, y } = point;
-    decoder?.notifyInput();
-    send(encodeInjectTouchEvent({
-        action : ACTION_UP,
-        pointerId : e.pointerId,
-        x,
-        y,
-        screenWidth : sessionMeta.value.width,
-        screenHeight : sessionMeta.value.height,
-        pressure : 0,
-        buttons : 0,
-    }));
-};
-
 const onWheel = (e) => {
-    if (!sessionMeta.value) return;
-    e.preventDefault();
-    const point = toDevicePoint(e);
+    const surface = getPointerSurface();
+    const point = mapVideoPoint(surface, e);
     if (!point) return;
+    e.preventDefault();
     const { x, y } = point;
     // 同时传递触控板的横、纵两个轴，并保留高精度小数增量；鼠标滚轮仍只有纵轴。
     // Chromium 横向触控板增量与 Android HSCROLL 的直觉方向一致，无需使用纵轴的反向映射。
@@ -492,7 +450,7 @@ const onWheel = (e) => {
     const vScroll = wheelDeltaToScrollTicks(e.deltaY, e.deltaMode);
     decoder?.notifyInput();
     send(encodeScrollEvent({
-        x, y, screenWidth: sessionMeta.value.width, screenHeight: sessionMeta.value.height,
+        x, y, screenWidth: surface.width, screenHeight: surface.height,
         hScroll, vScroll,
     }));
 };
@@ -602,15 +560,17 @@ const customizeQuality = () => {
 };
 
 onMounted(async () => {
+    window.addEventListener("blur", activePointers.cancelAll);
     await searchDevices();
     if (props.standalone && selectedDevice.value) await startMirror();
 });
 onBeforeUnmount(() => {
     disposed = true;
-    activePointers.clear();
+    window.removeEventListener("blur", activePointers.cancelAll);
     removeWindowSizeListener?.();
     removeWindowSizeListener = null;
     if (props.standalone) stopMirror();
+    else activePointers.clear();
 });
 </script>
 
@@ -700,8 +660,9 @@ onBeforeUnmount(() => {
                 :class="{ 'sidebar-collapsed': sidebarCollapsed }">
                 <div class="mirror-stage">
                     <canvas ref="canvasRef" class="mirror-canvas" tabindex="0"
-                        @pointerdown="onPointerDown" @pointerrawupdate="onPointerMove" @pointermove="onPointerMove"
-                        @pointerup="onPointerUp" @pointercancel="onPointerUp" @wheel="onWheel"
+                        @pointerdown="activePointers.down" @pointerrawupdate="activePointers.move" @pointermove="activePointers.move"
+                        @pointerup="activePointers.up" @pointercancel="activePointers.cancel"
+                        @lostpointercapture="activePointers.cancel" @wheel="onWheel"
                         @keydown="onKeydown" @keyup="onKeyup"></canvas>
                     <p v-if="!hasVideoFrame" class="hint mirror-placeholder" role="status">{{
                         t(switchingQuality ? '正在切换画质…' : '正在连接设备画面…')
